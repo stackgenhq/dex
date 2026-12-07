@@ -12,7 +12,12 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/dexidp/dex/connector"
+	"github.com/dexidp/dex/v2/connector"
+)
+
+var (
+	_ connector.PasswordConnector = (*conn)(nil)
+	_ connector.RefreshConnector  = (*conn)(nil)
 )
 
 type conn struct {
@@ -102,11 +107,6 @@ type userResponse struct {
 		ID    string `json:"id"`
 	} `json:"user"`
 }
-
-var (
-	_ connector.PasswordConnector = &conn{}
-	_ connector.RefreshConnector  = &conn{}
-)
 
 // Open returns an authentication strategy using Keystone.
 func (c *Config) Open(id string, logger *slog.Logger) (connector.Connector, error) {

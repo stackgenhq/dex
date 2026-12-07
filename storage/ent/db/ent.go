@@ -12,16 +12,18 @@ import (
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
-	"github.com/dexidp/dex/storage/ent/db/authcode"
-	"github.com/dexidp/dex/storage/ent/db/authrequest"
-	"github.com/dexidp/dex/storage/ent/db/connector"
-	"github.com/dexidp/dex/storage/ent/db/devicerequest"
-	"github.com/dexidp/dex/storage/ent/db/devicetoken"
-	"github.com/dexidp/dex/storage/ent/db/keys"
-	"github.com/dexidp/dex/storage/ent/db/oauth2client"
-	"github.com/dexidp/dex/storage/ent/db/offlinesession"
-	"github.com/dexidp/dex/storage/ent/db/password"
-	"github.com/dexidp/dex/storage/ent/db/refreshtoken"
+	"github.com/dexidp/dex/v2/storage/ent/db/authcode"
+	"github.com/dexidp/dex/v2/storage/ent/db/authrequest"
+	"github.com/dexidp/dex/v2/storage/ent/db/authsession"
+	"github.com/dexidp/dex/v2/storage/ent/db/connector"
+	"github.com/dexidp/dex/v2/storage/ent/db/devicerequest"
+	"github.com/dexidp/dex/v2/storage/ent/db/devicetoken"
+	"github.com/dexidp/dex/v2/storage/ent/db/keys"
+	"github.com/dexidp/dex/v2/storage/ent/db/oauth2client"
+	"github.com/dexidp/dex/v2/storage/ent/db/offlinesession"
+	"github.com/dexidp/dex/v2/storage/ent/db/password"
+	"github.com/dexidp/dex/v2/storage/ent/db/refreshtoken"
+	"github.com/dexidp/dex/v2/storage/ent/db/useridentity"
 )
 
 // ent aliases to avoid import conflicts in user's code.
@@ -84,6 +86,7 @@ func checkColumn(t, c string) error {
 		columnCheck = sql.NewColumnCheck(map[string]func(string) bool{
 			authcode.Table:       authcode.ValidColumn,
 			authrequest.Table:    authrequest.ValidColumn,
+			authsession.Table:    authsession.ValidColumn,
 			connector.Table:      connector.ValidColumn,
 			devicerequest.Table:  devicerequest.ValidColumn,
 			devicetoken.Table:    devicetoken.ValidColumn,
@@ -92,6 +95,7 @@ func checkColumn(t, c string) error {
 			offlinesession.Table: offlinesession.ValidColumn,
 			password.Table:       password.ValidColumn,
 			refreshtoken.Table:   refreshtoken.ValidColumn,
+			useridentity.Table:   useridentity.ValidColumn,
 		})
 	})
 	return columnCheck(t, c)

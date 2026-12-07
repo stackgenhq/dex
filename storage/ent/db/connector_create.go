@@ -9,7 +9,7 @@ import (
 
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
-	"github.com/dexidp/dex/storage/ent/db/connector"
+	"github.com/dexidp/dex/v2/storage/ent/db/connector"
 )
 
 // ConnectorCreate is the builder for creating a Connector entity.
@@ -40,6 +40,12 @@ func (_c *ConnectorCreate) SetResourceVersion(v string) *ConnectorCreate {
 // SetConfig sets the "config" field.
 func (_c *ConnectorCreate) SetConfig(v []byte) *ConnectorCreate {
 	_c.mutation.SetConfig(v)
+	return _c
+}
+
+// SetGrantTypes sets the "grant_types" field.
+func (_c *ConnectorCreate) SetGrantTypes(v []string) *ConnectorCreate {
+	_c.mutation.SetGrantTypes(v)
 	return _c
 }
 
@@ -160,6 +166,10 @@ func (_c *ConnectorCreate) createSpec() (*Connector, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.Config(); ok {
 		_spec.SetField(connector.FieldConfig, field.TypeBytes, value)
 		_node.Config = value
+	}
+	if value, ok := _c.mutation.GrantTypes(); ok {
+		_spec.SetField(connector.FieldGrantTypes, field.TypeJSON, value)
+		_node.GrantTypes = value
 	}
 	return _node, _spec
 }

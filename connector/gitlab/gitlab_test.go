@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dexidp/dex/connector"
+	"github.com/dexidp/dex/v2/connector"
 )
 
 func readValidRootCAData(t *testing.T) []byte {
@@ -127,7 +127,7 @@ func TestHandleCallbackCustomRootCADataEnablesTLSRequests(t *testing.T) {
 	req, err := http.NewRequest("GET", hostURL.String()+"?code=testcode", nil)
 	expectNil(t, err)
 
-	identity, err := conn.(connector.CallbackConnector).HandleCallback(connector.Scopes{Groups: false}, req)
+	identity, err := conn.(connector.CallbackConnector).HandleCallback(connector.Scopes{Groups: false}, nil, req)
 	if err != nil {
 		t.Fatalf("HandleCallback() error: %v", err)
 	}
@@ -170,10 +170,28 @@ func TestHandleCallbackWithoutRootCADataFailsTLS(t *testing.T) {
 	req, err := http.NewRequest("GET", hostURL.String()+"?code=testcode", nil)
 	expectNil(t, err)
 
-	_, err = conn.(connector.CallbackConnector).HandleCallback(connector.Scopes{Groups: false}, req)
+	_, err = conn.(connector.CallbackConnector).HandleCallback(connector.Scopes{Groups: false}, nil, req)
 	if err == nil {
 		t.Fatalf("expected TLS error, got nil")
 	}
+}
+
+func TestOAuth2ConfigScopesForInheritedGroups(t *testing.T) {
+	c := gitlabConnector{inheritedGroups: true}
+
+	cfg := c.oauth2Config(connector.Scopes{})
+	expectEquals(t, cfg.Scopes, []string{scopeUser})
+
+	cfg = c.oauth2Config(connector.Scopes{Groups: true})
+	expectEquals(t, cfg.Scopes, []string{scopeUser, scopeOpenID, scopeReadAPI})
+
+	c.groups = []string{"team-1"}
+	cfg = c.oauth2Config(connector.Scopes{})
+	expectEquals(t, cfg.Scopes, []string{scopeUser, scopeOpenID, scopeReadAPI})
+
+	c.getGroupsPermission = true
+	cfg = c.oauth2Config(connector.Scopes{Groups: true})
+	expectEquals(t, cfg.Scopes, []string{scopeUser, scopeOpenID, scopeReadAPI})
 }
 
 func TestUserGroups(t *testing.T) {
@@ -185,13 +203,63 @@ func TestUserGroups(t *testing.T) {
 	defer s.Close()
 
 	c := gitlabConnector{baseURL: s.URL}
-	groups, err := c.getGroups(context.Background(), newClient(), true, "joebloggs")
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
 
 	expectNil(t, err)
 	expectEquals(t, groups, []string{
 		"team-1",
 		"team-2",
 	})
+}
+
+func TestUserGroupsWithInheritedGroups(t *testing.T) {
+	s := newTestServer(map[string]interface{}{
+		"/oauth/userinfo": userInfo{
+			Groups: []string{"team-legacy"},
+		},
+		"/api/v4/groups?all_available=false&page=1&per_page=100": []gitlabGroup{
+			{FullPath: "team-1"},
+			{FullPath: "team-2/sub"},
+		},
+	})
+	defer s.Close()
+
+	c := gitlabConnector{baseURL: s.URL, inheritedGroups: true}
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
+
+	expectNil(t, err)
+	expectEquals(t, groups, []string{
+		"team-1",
+		"team-2/sub",
+	})
+}
+
+func TestUserGroupsWithInheritedGroupsPagination(t *testing.T) {
+	pageOneGroups := make([]gitlabGroup, 0, inheritedGroupsPerPage)
+	expectedGroups := make([]string, 0, inheritedGroupsPerPage+1)
+	for i := 0; i < inheritedGroupsPerPage; i++ {
+		group := fmt.Sprintf("team-%03d", i)
+		pageOneGroups = append(pageOneGroups, gitlabGroup{FullPath: group})
+		expectedGroups = append(expectedGroups, group)
+	}
+	expectedGroups = append(expectedGroups, "team-100")
+
+	s := newTestServer(map[string]interface{}{
+		"/oauth/userinfo": userInfo{
+			Groups: []string{},
+		},
+		"/api/v4/groups?all_available=false&page=1&per_page=100": pageOneGroups,
+		"/api/v4/groups?all_available=false&page=2&per_page=100": []gitlabGroup{
+			{FullPath: "team-100"},
+		},
+	})
+	defer s.Close()
+
+	c := gitlabConnector{baseURL: s.URL, inheritedGroups: true}
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
+
+	expectNil(t, err)
+	expectEquals(t, groups, expectedGroups)
 }
 
 func TestUserGroupsWithFiltering(t *testing.T) {
@@ -203,11 +271,36 @@ func TestUserGroupsWithFiltering(t *testing.T) {
 	defer s.Close()
 
 	c := gitlabConnector{baseURL: s.URL, groups: []string{"team-1"}}
-	groups, err := c.getGroups(context.Background(), newClient(), true, "joebloggs")
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
 
 	expectNil(t, err)
 	expectEquals(t, groups, []string{
 		"team-1",
+	})
+}
+
+func TestUserGroupsWithInheritedGroupsFiltering(t *testing.T) {
+	s := newTestServer(map[string]interface{}{
+		"/oauth/userinfo": userInfo{
+			Groups: []string{"team-legacy"},
+		},
+		"/api/v4/groups?all_available=false&page=1&per_page=100": []gitlabGroup{
+			{FullPath: "team-1"},
+			{FullPath: "team-2/sub"},
+		},
+	})
+	defer s.Close()
+
+	c := gitlabConnector{
+		baseURL:         s.URL,
+		groups:          []string{"team-2/sub"},
+		inheritedGroups: true,
+	}
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
+
+	expectNil(t, err)
+	expectEquals(t, groups, []string{
+		"team-2/sub",
 	})
 }
 
@@ -220,7 +313,7 @@ func TestUserGroupsWithoutOrgs(t *testing.T) {
 	defer s.Close()
 
 	c := gitlabConnector{baseURL: s.URL}
-	groups, err := c.getGroups(context.Background(), newClient(), true, "joebloggs")
+	groups, err := c.resolveIdentityGroups(context.Background(), newClient(), true, "joebloggs", 12345678)
 
 	expectNil(t, err)
 	expectEquals(t, len(groups), 0)
@@ -247,7 +340,7 @@ func TestUsernameIncludedInFederatedIdentity(t *testing.T) {
 	expectNil(t, err)
 
 	c := gitlabConnector{baseURL: s.URL, httpClient: newClient()}
-	identity, err := c.HandleCallback(connector.Scopes{Groups: false}, req)
+	identity, err := c.HandleCallback(connector.Scopes{Groups: false}, nil, req)
 
 	expectNil(t, err)
 	expectEquals(t, identity.Username, "some@email.com")
@@ -255,7 +348,7 @@ func TestUsernameIncludedInFederatedIdentity(t *testing.T) {
 	expectEquals(t, 0, len(identity.Groups))
 
 	c = gitlabConnector{baseURL: s.URL, httpClient: newClient()}
-	identity, err = c.HandleCallback(connector.Scopes{Groups: true}, req)
+	identity, err = c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
 
 	expectNil(t, err)
 	expectEquals(t, identity.Username, "some@email.com")
@@ -283,7 +376,7 @@ func TestLoginUsedAsIDWhenConfigured(t *testing.T) {
 	expectNil(t, err)
 
 	c := gitlabConnector{baseURL: s.URL, httpClient: newClient(), useLoginAsID: true}
-	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, req)
+	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
 
 	expectNil(t, err)
 	expectEquals(t, identity.UserID, "joebloggs")
@@ -310,7 +403,7 @@ func TestLoginWithTeamWhitelisted(t *testing.T) {
 	expectNil(t, err)
 
 	c := gitlabConnector{baseURL: s.URL, httpClient: newClient(), groups: []string{"team-1"}}
-	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, req)
+	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
 
 	expectNil(t, err)
 	expectEquals(t, identity.UserID, "12345678")
@@ -337,7 +430,7 @@ func TestLoginWithTeamNonWhitelisted(t *testing.T) {
 	expectNil(t, err)
 
 	c := gitlabConnector{baseURL: s.URL, httpClient: newClient(), groups: []string{"team-2"}}
-	_, err = c.HandleCallback(connector.Scopes{Groups: true}, req)
+	_, err = c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
 
 	expectNotNil(t, err, "HandleCallback error")
 	expectEquals(t, err.Error(), "gitlab: get groups: gitlab: user \"joebloggs\" is not in any of the required groups")
@@ -371,7 +464,7 @@ func TestRefresh(t *testing.T) {
 	})
 	expectNil(t, err)
 
-	identity, err := c.HandleCallback(connector.Scopes{OfflineAccess: true}, req)
+	identity, err := c.HandleCallback(connector.Scopes{OfflineAccess: true}, nil, req)
 	expectNil(t, err)
 	expectEquals(t, identity.Username, "some@email.com")
 	expectEquals(t, identity.UserID, "12345678")
@@ -435,7 +528,7 @@ func TestGroupsWithPermission(t *testing.T) {
 	expectNil(t, err)
 
 	c := gitlabConnector{baseURL: s.URL, httpClient: newClient(), getGroupsPermission: true}
-	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, req)
+	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
 	expectNil(t, err)
 
 	expectEquals(t, identity.Groups, []string{
@@ -450,6 +543,115 @@ func TestGroupsWithPermission(t *testing.T) {
 		"ops/project:owner",
 		"dev/project1:maintainer",
 		"dev/project2:developer",
+	})
+}
+
+func TestGroupsWithPermissionAndInheritedGroups(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+
+		switch r.RequestURI {
+		case "/api/v4/user":
+			json.NewEncoder(w).Encode(gitlabUser{Email: "some@email.com", ID: 12345678, Name: "Joe Bloggs", Username: "joebloggs"})
+		case "/oauth/token":
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"access_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+				"expires_in":   "30",
+			})
+		case "/oauth/userinfo":
+			json.NewEncoder(w).Encode(userInfo{
+				Groups:          []string{"ignored-direct-group"},
+				OwnerPermission: []string{"ops"},
+			})
+		case "/api/v4/groups?all_available=false&page=1&per_page=100":
+			json.NewEncoder(w).Encode([]gitlabGroup{
+				{ID: 1, FullPath: "ops"},
+				{ID: 2, FullPath: "ops/project"},
+				{ID: 3, FullPath: "analytics"},
+			})
+		case "/api/v4/groups/3/members/all/12345678":
+			json.NewEncoder(w).Encode(gitlabGroupMember{AccessLevel: accessLevelReporter})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+
+	hostURL, err := url.Parse(s.URL)
+	expectNil(t, err)
+
+	req, err := http.NewRequest("GET", hostURL.String(), nil)
+	expectNil(t, err)
+
+	c := gitlabConnector{
+		baseURL:             s.URL,
+		httpClient:          newClient(),
+		getGroupsPermission: true,
+		inheritedGroups:     true,
+	}
+	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
+	expectNil(t, err)
+
+	expectEquals(t, identity.Groups, []string{
+		"ops",
+		"ops/project",
+		"analytics",
+		"ops:owner",
+		"ops/project:owner",
+		"analytics:reporter",
+	})
+}
+
+func TestGroupsWithPermissionAndInheritedGroupsSkipsForbiddenPermissionLookup(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+
+		switch r.RequestURI {
+		case "/api/v4/user":
+			json.NewEncoder(w).Encode(gitlabUser{Email: "some@email.com", ID: 12345678, Name: "Joe Bloggs", Username: "joebloggs"})
+		case "/oauth/token":
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"access_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+				"expires_in":   "30",
+			})
+		case "/oauth/userinfo":
+			json.NewEncoder(w).Encode(userInfo{
+				Groups:          []string{"ignored-direct-group"},
+				OwnerPermission: []string{"ops"},
+			})
+		case "/api/v4/groups?all_available=false&page=1&per_page=100":
+			json.NewEncoder(w).Encode([]gitlabGroup{
+				{ID: 1, FullPath: "ops"},
+				{ID: 2, FullPath: "private/analytics"},
+			})
+		case "/api/v4/groups/2/members/all/12345678":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"403 Forbidden"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+
+	hostURL, err := url.Parse(s.URL)
+	expectNil(t, err)
+
+	req, err := http.NewRequest("GET", hostURL.String(), nil)
+	expectNil(t, err)
+
+	c := gitlabConnector{
+		baseURL:             s.URL,
+		httpClient:          newClient(),
+		getGroupsPermission: true,
+		inheritedGroups:     true,
+	}
+	identity, err := c.HandleCallback(connector.Scopes{Groups: true}, nil, req)
+	expectNil(t, err)
+
+	expectEquals(t, identity.Groups, []string{
+		"ops",
+		"private/analytics",
+		"ops:owner",
 	})
 }
 
@@ -483,5 +685,90 @@ func expectNotNil(t *testing.T, a interface{}, msg string) {
 func expectEquals(t *testing.T, a interface{}, b interface{}) {
 	if !reflect.DeepEqual(a, b) {
 		t.Errorf("Expected %+v to equal %+v", a, b)
+	}
+}
+
+func TestTokenIdentity(t *testing.T) {
+	// Note: These tests verify that the connector returns groups based on its configuration.
+	// The actual inclusion of groups in the final Dex token depends on the 'groups' scope
+	// in the token exchange request, which is handled by the Dex server, not the connector.
+	tests := []struct {
+		name                string
+		userInfo            userInfo
+		groups              []string
+		getGroupsPermission bool
+		useLoginAsID        bool
+		expectUserID        string
+		expectGroups        []string
+	}{
+		{
+			name:         "without groups config",
+			expectUserID: "12345678",
+			expectGroups: nil,
+		},
+		{
+			name: "with groups filter",
+			userInfo: userInfo{
+				Groups: []string{"team-1", "team-2"},
+			},
+			groups:       []string{"team-1"},
+			expectUserID: "12345678",
+			expectGroups: []string{"team-1"},
+		},
+		{
+			name: "with groups permission",
+			userInfo: userInfo{
+				Groups:               []string{"ops", "dev"},
+				OwnerPermission:      []string{"ops"},
+				DeveloperPermission:  []string{"dev"},
+				MaintainerPermission: []string{},
+			},
+			getGroupsPermission: true,
+			expectUserID:        "12345678",
+			expectGroups:        []string{"ops", "dev", "ops:owner", "dev:developer"},
+		},
+		{
+			name:         "with useLoginAsID",
+			useLoginAsID: true,
+			expectUserID: "joebloggs",
+			expectGroups: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := map[string]interface{}{
+				"/api/v4/user": gitlabUser{
+					Email:    "some@email.com",
+					ID:       12345678,
+					Name:     "Joe Bloggs",
+					Username: "joebloggs",
+				},
+				"/oauth/userinfo": tc.userInfo,
+			}
+
+			s := newTestServer(responses)
+			defer s.Close()
+
+			c := gitlabConnector{
+				baseURL:             s.URL,
+				httpClient:          newClient(),
+				groups:              tc.groups,
+				getGroupsPermission: tc.getGroupsPermission,
+				useLoginAsID:        tc.useLoginAsID,
+			}
+
+			accessToken := "test-access-token"
+			ctx := context.Background()
+			identity, err := c.TokenIdentity(ctx, "urn:ietf:params:oauth:token-type:access_token", accessToken)
+
+			expectNil(t, err)
+			expectEquals(t, identity.UserID, tc.expectUserID)
+			expectEquals(t, identity.Username, "Joe Bloggs")
+			expectEquals(t, identity.PreferredUsername, "joebloggs")
+			expectEquals(t, identity.Email, "some@email.com")
+			expectEquals(t, identity.EmailVerified, true)
+			expectEquals(t, identity.Groups, tc.expectGroups)
+		})
 	}
 }
