@@ -4,7 +4,7 @@ package connector
 
 import (
 	"entgo.io/ent/dialect/sql"
-	"github.com/dexidp/dex/storage/ent/db/predicate"
+	"github.com/dexidp/dex/v2/storage/ent/db/predicate"
 )
 
 // ID filters vertices based on their ID field.
@@ -315,6 +315,16 @@ func ConfigLT(v []byte) predicate.Connector {
 // ConfigLTE applies the LTE predicate on the "config" field.
 func ConfigLTE(v []byte) predicate.Connector {
 	return predicate.Connector(sql.FieldLTE(FieldConfig, v))
+}
+
+// GrantTypesIsNil applies the IsNil predicate on the "grant_types" field.
+func GrantTypesIsNil() predicate.Connector {
+	return predicate.Connector(sql.FieldIsNull(FieldGrantTypes))
+}
+
+// GrantTypesNotNil applies the NotNil predicate on the "grant_types" field.
+func GrantTypesNotNil() predicate.Connector {
+	return predicate.Connector(sql.FieldNotNull(FieldGrantTypes))
 }
 
 // And groups predicates with the AND operator between them.

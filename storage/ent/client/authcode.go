@@ -3,7 +3,7 @@ package client
 import (
 	"context"
 
-	"github.com/dexidp/dex/storage"
+	"github.com/dexidp/dex/v2/storage"
 )
 
 // CreateAuthCode saves provided auth code into the database.
@@ -26,6 +26,8 @@ func (d *Database) CreateAuthCode(ctx context.Context, code storage.AuthCode) er
 		SetExpiry(code.Expiry.UTC()).
 		SetConnectorID(code.ConnectorID).
 		SetConnectorData(code.ConnectorData).
+		SetAuthTime(code.AuthTime).
+		SetSessionID(code.SessionID).
 		Save(ctx)
 	if err != nil {
 		return convertDBError("create auth code: %w", err)
