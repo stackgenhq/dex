@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dexidp/dex/v2/server/internal"
 	"github.com/dexidp/dex/v2/server/oauth2"
 	"github.com/dexidp/dex/v2/server/tokens"
 	"github.com/dexidp/dex/v2/storage"
@@ -119,6 +120,88 @@ func TestHandleTokenExchange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// postTokenExchange sends a token-exchange request as client_1 for subjectToken
+// and returns the recorded response.
+func postTokenExchange(t *testing.T, serverURL string, s *Server, connectorID, subjectToken string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	vals := make(url.Values)
+	vals.Set("grant_type", oauth2.GrantTypeTokenExchange)
+	setNonEmpty(vals, "connector_id", connectorID)
+	vals.Set("scope", "openid")
+	vals.Set("requested_token_type", oauth2.TokenTypeAccess)
+	vals.Set("subject_token_type", oauth2.TokenTypeAccess)
+	vals.Set("subject_token", subjectToken)
+	vals.Set("client_id", "client_1")
+	vals.Set("client_secret", "secret_1")
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, serverURL+"/token", strings.NewReader(vals.Encode()))
+	req.Header.Set("content-type", "application/x-www-form-urlencoded")
+	s.ServeHTTP(rr, req)
+	return rr
+}
+
+// TestHandleTokenExchangeLocal exchanges a token dex itself issued: with the
+// reserved connector_id "local", or none at all, the subject token is verified
+// against dex's own keys instead of by a connector.
+func TestHandleTokenExchangeLocal(t *testing.T) {
+	ctx := t.Context()
+	httpServer, s := newTestServer(t, func(c *Config) {
+		c.Storage.CreateClient(ctx, storage.Client{
+			ID:     "client_1",
+			Secret: "secret_1",
+		})
+	})
+	defer httpServer.Close()
+
+	// A token dex issued, minted through the mock connector's exchange.
+	rr := postTokenExchange(t, httpServer.URL, s, "mock", "foobar")
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var issued tokens.Response
+	require.NoError(t, json.NewDecoder(rr.Result().Body).Decode(&issued))
+	require.NotEmpty(t, issued.AccessToken)
+
+	tests := []struct {
+		name        string
+		connectorID string
+		wantConnID  string
+	}{
+		{
+			name:        "explicit local connector is kept on the issued token",
+			connectorID: "local",
+			wantConnID:  "local",
+		},
+		{
+			name:        "empty connector takes the subject's connector",
+			connectorID: "",
+			wantConnID:  "mock",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := postTokenExchange(t, httpServer.URL, s, tc.connectorID, issued.AccessToken)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			var res tokens.Response
+			require.NoError(t, json.NewDecoder(rr.Result().Body).Decode(&res))
+			require.Equal(t, oauth2.TokenTypeAccess, res.IssuedTokenType)
+
+			idToken, err := s.issuer.VerifyToken(ctx, res.AccessToken)
+			require.NoError(t, err)
+			var sub internal.IDTokenSubject
+			require.NoError(t, internal.Unmarshal(idToken.Subject, &sub))
+			require.Equal(t, "0-385-28089-0", sub.UserId)
+			require.Equal(t, tc.wantConnID, sub.ConnId)
+		})
+	}
+
+	t.Run("subject token not issued by dex is rejected", func(t *testing.T) {
+		rr := postTokenExchange(t, httpServer.URL, s, "local", "foobar")
+		require.Equal(t, http.StatusUnauthorized, rr.Code, rr.Body.String())
+	})
 }
 
 func TestHandleTokenExchangeLogsSuccess(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/uuid"
 
 	"github.com/dexidp/dex/v2/server/signer"
@@ -186,6 +187,16 @@ func (i *Issuer) SignIDToken(ctx context.Context, auth Authorization, accessToke
 		return "", expiry, fmt.Errorf("failed to sign payload: %v", err)
 	}
 	return idToken, expiry, nil
+}
+
+// VerifyToken verifies a raw JWT this issuer signed -- an ID token or an access
+// token, which dex signs the same way -- against the signer's validation keys,
+// the issuer and its expiry. The audience is not checked, so a token minted for
+// any client verifies; callers that need the client read it from the returned
+// IDToken's Audience.
+func (i *Issuer) VerifyToken(ctx context.Context, raw string) (*oidc.IDToken, error) {
+	verifier := oidc.NewVerifier(i.issuerURL.String(), &signer.KeySet{Signer: i.signer}, &oidc.Config{SkipClientIDCheck: true})
+	return verifier.Verify(ctx, raw)
 }
 
 // crossClientTrusted reports whether peerID's client trusts clientID as a peer.
