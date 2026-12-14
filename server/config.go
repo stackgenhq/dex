@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/dexidp/dex/v2/server/authflow"
+	"github.com/dexidp/dex/v2/server/cimd"
 	"github.com/dexidp/dex/v2/server/mfa"
 	"github.com/dexidp/dex/v2/server/oauth2"
 	"github.com/dexidp/dex/v2/server/session"
@@ -75,6 +76,11 @@ type Config struct {
 
 	// PKCE configuration
 	PKCE authflow.PKCEConfig
+
+	// ClientIDMetadataDocuments lets a client use the https URL of its Client
+	// ID Metadata Document as client_id, with no registration. Off unless
+	// Enabled is set.
+	ClientIDMetadataDocuments cimd.Config
 
 	GCFrequency time.Duration // Defaults to 5 minutes
 

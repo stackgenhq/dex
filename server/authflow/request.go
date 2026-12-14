@@ -86,6 +86,12 @@ func (h *Handler) redirectWithError(w http.ResponseWriter, r *http.Request, auth
 }
 
 func validateRedirectURI(client storage.Client, redirectURI string) bool {
+	// Anyone can put a metadata document's URL in client_id, so the redirect
+	// must be one the document itself lists; the only leniency is the RFC 8252
+	// §7.3 port of a loopback URI it lists.
+	if client.ClientIDMetadataDocument {
+		return matchMetadataDocumentRedirectURI(client.RedirectURIs, redirectURI)
+	}
 	// Allow named RedirectURIs for both public and non-public clients.
 	// This is required to make PKCE-enabled web apps work when configured as public clients.
 	for _, uri := range client.RedirectURIs {
@@ -411,4 +417,36 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 		},
 		HMACKey: storage.NewHMACKey(crypto.SHA256),
 	}, idTokenHintSubject, nil
+}
+
+// matchMetadataDocumentRedirectURI matches redirectURI against the redirect URIs
+// of a Client ID Metadata Document client: exactly, or, for a loopback URI the
+// document lists, with any port (RFC 8252 §7.3: native apps pick a free port at
+// run time). Scheme, host, path and query must still match.
+func matchMetadataDocumentRedirectURI(registered []string, redirectURI string) bool {
+	if slices.Contains(registered, redirectURI) {
+		return true
+	}
+	if !isLoopbackRedirectURI(redirectURI) {
+		return false
+	}
+	got, err := url.Parse(redirectURI)
+	if err != nil {
+		return false
+	}
+	for _, uri := range registered {
+		if !isLoopbackRedirectURI(uri) {
+			continue
+		}
+		want, err := url.Parse(uri)
+		if err != nil {
+			continue
+		}
+		if want.Scheme == got.Scheme && want.Hostname() == got.Hostname() &&
+			want.EscapedPath() == got.EscapedPath() && want.RawQuery == got.RawQuery &&
+			want.User == nil && got.User == nil && got.Fragment == "" {
+			return true
+		}
+	}
+	return false
 }

@@ -32,6 +32,10 @@ type Handler struct {
 	GrantTypes      []string
 	PKCEMethods     []string
 	SessionsEnabled bool
+	// ClientIDMetadataDocuments advertises that client_id may be the https URL
+	// of a Client ID Metadata Document (client_id_metadata_document_supported),
+	// and that such a public client authenticates at /token with "none".
+	ClientIDMetadataDocuments bool
 
 	docOnce sync.Once
 	docData []byte
@@ -87,6 +91,9 @@ type Document struct {
 	Scopes                   []string `json:"scopes_supported"`
 	AuthMethods              []string `json:"token_endpoint_auth_methods_supported"`
 	Claims                   []string `json:"claims_supported"`
+	// ClientIDMetadataDocumentSupported is omitted, rather than sent as false,
+	// when resolution is off.
+	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
 }
 
 // OAuth2Metadata is the RFC 8414 OAuth 2.0 Authorization Server Metadata
@@ -107,6 +114,9 @@ type OAuth2Metadata struct {
 	CodeChallengeAlgs []string `json:"code_challenge_methods_supported,omitempty"`
 	Scopes            []string `json:"scopes_supported,omitempty"`
 	AuthMethods       []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	// ClientIDMetadataDocumentSupported tells MCP clients they may use the URL
+	// of their metadata document as client_id instead of registering.
+	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
 }
 
 // Keys serves the JSON Web Key Set.
@@ -221,6 +231,11 @@ func (h *Handler) Construct(ctx context.Context) Document {
 
 	d.GrantTypes = h.GrantTypes
 
+	if h.ClientIDMetadataDocuments {
+		d.ClientIDMetadataDocumentSupported = true
+		d.AuthMethods = append(d.AuthMethods, "none")
+	}
+
 	if h.SessionsEnabled {
 		d.EndSession = h.IssuerURL.AbsURL("/logout")
 		d.BackchannelLogout = true
@@ -256,6 +271,11 @@ func (h *Handler) ConstructOAuth2Metadata() OAuth2Metadata {
 	sort.Strings(d.ResponseTypes)
 
 	d.GrantTypes = h.GrantTypes
+
+	if h.ClientIDMetadataDocuments {
+		d.ClientIDMetadataDocumentSupported = true
+		d.AuthMethods = append(d.AuthMethods, "none")
+	}
 
 	return d
 }

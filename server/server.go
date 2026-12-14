@@ -16,6 +16,7 @@ import (
 	"github.com/dexidp/dex/v2/pkg/featureflags"
 	"github.com/dexidp/dex/v2/server/authflow"
 	"github.com/dexidp/dex/v2/server/backchannel"
+	"github.com/dexidp/dex/v2/server/cimd"
 	"github.com/dexidp/dex/v2/server/connectors"
 	"github.com/dexidp/dex/v2/server/consent"
 	"github.com/dexidp/dex/v2/server/device"
@@ -90,9 +91,18 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		return nil, err
 	}
 
+	backing := c.Storage
+	if c.ClientIDMetadataDocuments.Enabled {
+		resolver, err := cimd.NewResolver(c.ClientIDMetadataDocuments, c.Logger, prometheusRegisterer(c.PrometheusRegistry), rc.now)
+		if err != nil {
+			return nil, err
+		}
+		backing = cimd.WithClientIDMetadataDocuments(backing, resolver)
+	}
+
 	s := &Server{
 		issuerURL: rc.issuerURL,
-		storage:   newKeyCacher(c.Storage, rc.now),
+		storage:   newKeyCacher(backing, rc.now),
 		templates: rc.templates,
 		logger:    c.Logger,
 	}
@@ -123,6 +133,8 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		GrantTypes:      rc.grantTypes,
 		PKCEMethods:     c.PKCE.CodeChallengeMethodsSupported,
 		SessionsEnabled: c.SessionConfig != nil,
+
+		ClientIDMetadataDocuments: c.ClientIDMetadataDocuments.Enabled,
 	}
 
 	if err := s.openConnectors(ctx, c); err != nil {
@@ -402,4 +414,12 @@ func (s *Server) startGarbageCollection(ctx context.Context, frequency time.Dura
 // server still serves directly (e.g. /healthz).
 func (s *Server) renderError(r *http.Request, w http.ResponseWriter, status int, description string) {
 	templates.RenderError(s.templates, s.logger, r, w, status, description)
+}
+
+// prometheusRegisterer keeps a nil *Registry from becoming a non-nil interface.
+func prometheusRegisterer(r *prometheus.Registry) prometheus.Registerer {
+	if r == nil {
+		return nil
+	}
+	return r
 }

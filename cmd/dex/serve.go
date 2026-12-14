@@ -370,6 +370,14 @@ func runServe(options serveOptions) error {
 		return fmt.Errorf("unknown signer type %q", c.Signer.Type)
 	}
 
+	cimdConfig, err := c.OAuth2.ClientIDMetadataDocuments.ToServerConfig()
+	if err != nil {
+		return err
+	}
+	if cimdConfig.Enabled {
+		logger.Info("config client id metadata documents", "enabled", true, "allowed_hosts", cimdConfig.AllowedHosts)
+	}
+
 	serverConfig := server.Config{
 		AllowedGrantTypes:      c.OAuth2.GrantTypes,
 		SupportedResponseTypes: c.OAuth2.ResponseTypes,
@@ -380,6 +388,7 @@ func runServe(options serveOptions) error {
 			Enforce:                       c.OAuth2.PKCE.Enforce,
 			CodeChallengeMethodsSupported: c.OAuth2.PKCE.CodeChallengeMethodsSupported,
 		},
+		ClientIDMetadataDocuments:  cimdConfig,
 		Headers:                    c.Web.Headers.ToHTTPHeader(),
 		AllowedOrigins:             c.Web.AllowedOrigins,
 		AllowedHeaders:             c.Web.AllowedHeaders,
