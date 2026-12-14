@@ -1,0 +1,354 @@
+package server
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dexidp/dex/server/discovery"
+	"github.com/dexidp/dex/server/grants"
+	"github.com/dexidp/dex/server/internal"
+	"github.com/dexidp/dex/server/oauth2"
+	"github.com/dexidp/dex/server/tokens"
+	"github.com/dexidp/dex/storage"
+)
+
+const idJAGBearerResource = "https://mcp.example/mcp"
+
+// idJAGBearerSetup is two dex servers: one plays the enterprise IdP, issuing
+// ID-JAGs, the other the Resource Authorization Server that accepts them.
+type idJAGBearerSetup struct {
+	idp, ras             *httptest.Server
+	idpServer, rasServer *Server
+	registry             *prometheus.Registry
+}
+
+func newIDJAGBearerSetup(t *testing.T, mutate func(*grants.IDJAGTrustedIssuer)) *idJAGBearerSetup {
+	t.Helper()
+	ctx := t.Context()
+	st := &idJAGBearerSetup{registry: prometheus.NewRegistry()}
+	st.idp, st.idpServer = newTestServer(t, nil)
+	t.Cleanup(st.idp.Close)
+
+	trusted := grants.IDJAGTrustedIssuer{
+		Issuer:           st.idp.URL,
+		ConnectorID:      "mock",
+		AllowedResources: []string{idJAGBearerResource},
+	}
+	if mutate != nil {
+		mutate(&trusted)
+	}
+	st.ras, st.rasServer = newTestServer(t, func(c *Config) {
+		require.NoError(t, c.Storage.CreateClient(ctx, storage.Client{ID: "harness", Secret: "harness-secret"}))
+		require.NoError(t, c.Storage.CreateClient(ctx, storage.Client{ID: "other", Secret: "other-secret"}))
+		require.NoError(t, c.Storage.CreateClient(ctx, storage.Client{ID: "public-harness", Public: true}))
+		c.AllowedGrantTypes = append(c.AllowedGrantTypes, oauth2.GrantTypeJWTBearer)
+		c.IDJAGBearer = &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{trusted}}
+		c.PrometheusRegistry = st.registry
+	})
+	t.Cleanup(st.ras.Close)
+	return st
+}
+
+// idJAGClaims are the claims of a valid ID-JAG for the harness client.
+func (st *idJAGBearerSetup) idJAGClaims() map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss":            st.idp.URL,
+		"sub":            "00u1abcd",
+		"aud":            st.ras.URL,
+		"client_id":      "harness",
+		"jti":            storage.NewID(),
+		"iat":            now.Unix(),
+		"exp":            now.Add(5 * time.Minute).Unix(),
+		"scope":          "openid email chat.read",
+		"email":          "kilgore@kilgore.trout",
+		"email_verified": true,
+	}
+}
+
+// sign signs claims with the IdP's key, as an ID-JAG unless typ says otherwise.
+func signIDJAGBearer(t *testing.T, claims map[string]any, typ string) string {
+	t.Helper()
+	opts := (&jose.SignerOptions{}).WithType(jose.ContentType(typ))
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: testKey}, opts)
+	require.NoError(t, err)
+	payload, err := json.Marshal(claims)
+	require.NoError(t, err)
+	jws, err := sig.Sign(payload)
+	require.NoError(t, err)
+	token, err := jws.CompactSerialize()
+	require.NoError(t, err)
+	return token
+}
+
+func (st *idJAGBearerSetup) post(t *testing.T, clientID, secret, assertion string, extra url.Values) (int, map[string]any) {
+	t.Helper()
+	vals := url.Values{}
+	vals.Set("grant_type", oauth2.GrantTypeJWTBearer)
+	vals.Set("assertion", assertion)
+	vals.Set("client_id", clientID)
+	if secret != "" {
+		vals.Set("client_secret", secret)
+	}
+	for k, v := range extra {
+		vals[k] = v
+	}
+	rr := postToken(t, st.rasServer, st.ras, vals)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body), rr.Body.String())
+	return rr.Code, body
+}
+
+func accessTokenClaims(t *testing.T, token string) map[string]any {
+	t.Helper()
+	jws, err := jose.ParseSignedCompact(token, []jose.SignatureAlgorithm{jose.RS256})
+	require.NoError(t, err)
+	payload, err := jws.Verify(&testKey.PublicKey)
+	require.NoError(t, err)
+	var claims map[string]any
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	return claims
+}
+
+func TestJWTBearerIDJAG(t *testing.T) {
+	t.Run("an ID-JAG from dex's own issuance is accepted", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, nil)
+		// The IdP side mints the ID-JAG exactly as dex's token exchange does.
+		assertion, _, err := st.idpServer.issuer.SignIDJAG(t.Context(), tokens.IDJAGClaims{
+			Subject:  "00u1abcd",
+			Audience: st.ras.URL,
+			ClientID: "harness",
+			Scope:    "openid email",
+			Email:    "kilgore@kilgore.trout",
+		}, 5*time.Minute)
+		require.NoError(t, err)
+
+		code, body := st.post(t, "harness", "harness-secret", assertion, nil)
+		require.Equal(t, http.StatusOK, code, body)
+		require.Equal(t, "bearer", body["token_type"])
+		require.Equal(t, "openid email", body["scope"], "the granted scope is returned")
+		require.Nil(t, body["refresh_token"], "no refresh token (draft §4.4.4)")
+		require.Nil(t, body["id_token"])
+
+		claims := accessTokenClaims(t, body["access_token"].(string))
+		require.Equal(t, st.ras.URL, claims["iss"])
+		require.Equal(t, "harness", claims["aud"], "bound to the harness when no resource is named")
+		require.Equal(t, "kilgore@kilgore.trout", claims["email"])
+
+		var sub internal.IDTokenSubject
+		require.NoError(t, internal.Unmarshal(claims["sub"].(string), &sub))
+		require.Equal(t, "00u1abcd", sub.UserId, "the user is the IdP's subject")
+		require.Equal(t, "mock", sub.ConnId, "through the issuer's connector, as an interactive login would be")
+
+		require.Equal(t, 1.0, st.idJAGBearerRequests("issued"))
+	})
+
+	t.Run("a resource binds the access token's audience", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, nil)
+		c := st.idJAGClaims()
+		c["resource"] = idJAGBearerResource
+
+		code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, c, oauth2.JWTTypeIDJAG), nil)
+		require.Equal(t, http.StatusOK, code, body)
+		claims := accessTokenClaims(t, body["access_token"].(string))
+		require.Equal(t, idJAGBearerResource, claims["aud"])
+		require.Equal(t, "harness", claims["azp"], "the client is the authorized party")
+	})
+
+	t.Run("a requested scope narrows the grant", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, nil)
+		code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, st.idJAGClaims(), oauth2.JWTTypeIDJAG), url.Values{"scope": {"openid"}})
+		require.Equal(t, http.StatusOK, code, body)
+		require.Equal(t, "openid", body["scope"])
+	})
+
+	refusals := []struct {
+		name      string
+		client    string
+		secret    string
+		mutate    func(st *idJAGBearerSetup, c map[string]any)
+		typ       string
+		trusted   func(*grants.IDJAGTrustedIssuer)
+		extra     url.Values
+		wantCode  int
+		wantError string
+		reason    string
+	}{
+		{name: "expired", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["iat"] = time.Now().Add(-10 * time.Minute).Unix()
+			c["exp"] = time.Now().Add(-5 * time.Minute).Unix()
+		}, wantError: oauth2.InvalidGrant, reason: "expired"},
+		{name: "issued in the future", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["iat"] = time.Now().Add(5 * time.Minute).Unix()
+			c["exp"] = time.Now().Add(9 * time.Minute).Unix()
+		}, wantError: oauth2.InvalidGrant, reason: "not_yet_valid"},
+		{name: "lifetime too long", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["exp"] = time.Now().Add(2 * time.Hour).Unix()
+		}, wantError: oauth2.InvalidGrant, reason: "lifetime_too_long"},
+		{name: "wrong audience", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["aud"] = "https://other-as.example"
+		}, wantError: oauth2.InvalidGrant, reason: "wrong_audience"},
+		{name: "two audiences", mutate: func(st *idJAGBearerSetup, c map[string]any) {
+			c["aud"] = []string{st.ras.URL, "https://other-as.example"}
+		}, wantError: oauth2.InvalidGrant, reason: "wrong_audience"},
+		{name: "issued to another client", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["client_id"] = "other"
+		}, wantError: oauth2.InvalidGrant, reason: "client_mismatch"},
+		{name: "untrusted issuer", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["iss"] = "https://evil.example"
+		}, wantError: oauth2.InvalidGrant, reason: "untrusted_issuer"},
+		{name: "not an ID-JAG", typ: "JWT", wantError: oauth2.InvalidGrant, reason: "wrong_typ"},
+		{name: "resource not governed here", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["resource"] = []string{idJAGBearerResource, "https://elsewhere.example/api"}
+		}, wantError: oauth2.InvalidGrant, reason: "resource_not_allowed"},
+		{name: "sender-constrained", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["cnf"] = map[string]any{"jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"}
+		}, wantError: oauth2.InvalidGrant, reason: "unsupported_cnf"},
+		{name: "missing jti", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			delete(c, "jti")
+		}, wantError: oauth2.InvalidGrant, reason: "missing_claim"},
+		{name: "scope beyond the assertion", extra: url.Values{"scope": {"openid groups"}}, wantError: oauth2.InvalidScope, reason: "scope_not_granted"},
+		{name: "client outside the issuer's allow-list", trusted: func(ti *grants.IDJAGTrustedIssuer) {
+			ti.AllowedClientIDs = []string{"other"}
+		}, wantError: oauth2.AccessDenied, reason: "client_not_allowed"},
+		{name: "public client", client: "public-harness", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["client_id"] = "public-harness"
+		}, wantCode: http.StatusUnauthorized, wantError: oauth2.InvalidClient, reason: "client_not_authenticated"},
+		{name: "wrong client secret", secret: "nope", wantCode: http.StatusUnauthorized, wantError: oauth2.InvalidClient},
+		{name: "malformed", mutate: nil, wantError: oauth2.InvalidGrant, reason: "malformed"},
+	}
+	for _, tc := range refusals {
+		t.Run("refuses: "+tc.name, func(t *testing.T) {
+			st := newIDJAGBearerSetup(t, tc.trusted)
+			c := st.idJAGClaims()
+			if tc.mutate != nil {
+				tc.mutate(st, c)
+			}
+			typ := tc.typ
+			if typ == "" {
+				typ = oauth2.JWTTypeIDJAG
+			}
+			assertion := signIDJAGBearer(t, c, typ)
+			if tc.name == "malformed" {
+				assertion = "not.a.jwt"
+			}
+			client, secret := "harness", "harness-secret"
+			if tc.client != "" {
+				client, secret = tc.client, ""
+			}
+			if tc.secret != "" {
+				secret = tc.secret
+			}
+
+			code, body := st.post(t, client, secret, assertion, tc.extra)
+			wantCode := tc.wantCode
+			if wantCode == 0 {
+				wantCode = http.StatusBadRequest
+			}
+			require.Equal(t, wantCode, code, body)
+			require.Equal(t, tc.wantError, body["error"], body)
+			require.Nil(t, body["access_token"])
+			if tc.reason != "" {
+				require.Equal(t, 1.0, st.idJAGBearerRejections(tc.reason), tc.reason)
+			}
+		})
+	}
+
+	t.Run("refuses: a key the issuer does not publish", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, nil)
+		other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+		sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: other}, (&jose.SignerOptions{}).WithType(oauth2.JWTTypeIDJAG))
+		require.NoError(t, err)
+		payload, _ := json.Marshal(st.idJAGClaims())
+		jws, err := sig.Sign(payload)
+		require.NoError(t, err)
+		assertion, _ := jws.CompactSerialize()
+
+		code, body := st.post(t, "harness", "harness-secret", assertion, nil)
+		require.Equal(t, http.StatusBadRequest, code)
+		require.Equal(t, oauth2.InvalidGrant, body["error"])
+	})
+
+	t.Run("refuses: a replayed ID-JAG", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, nil)
+		assertion := signIDJAGBearer(t, st.idJAGClaims(), oauth2.JWTTypeIDJAG)
+
+		code, body := st.post(t, "harness", "harness-secret", assertion, nil)
+		require.Equal(t, http.StatusOK, code, body)
+		code, body = st.post(t, "harness", "harness-secret", assertion, nil)
+		require.Equal(t, http.StatusBadRequest, code)
+		require.Equal(t, oauth2.InvalidGrant, body["error"])
+	})
+}
+
+func (st *idJAGBearerSetup) idJAGBearerRequests(result string) float64 {
+	return counterValue(st.registry, "dex_id_jag_bearer_requests_total", "result", result)
+}
+
+func (st *idJAGBearerSetup) idJAGBearerRejections(reason string) float64 {
+	return counterValue(st.registry, "dex_id_jag_bearer_rejections_total", "reason", reason)
+}
+
+// counterValue reads one labeled series of a counter registered with reg.
+func counterValue(reg *prometheus.Registry, name, label, value string) float64 {
+	families, _ := reg.Gather()
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == label && l.GetValue() == value {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func TestJWTBearerIDJAGDiscovery(t *testing.T) {
+	st := newIDJAGBearerSetup(t, nil)
+	rr := httptest.NewRecorder()
+	st.rasServer.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	var doc discovery.Document
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &doc))
+	require.Equal(t, []string{oauth2.GrantProfileIDJAG}, doc.AuthorizationGrantProfiles)
+	require.Contains(t, doc.GrantTypes, oauth2.GrantTypeJWTBearer, "a profile requires its grant type (draft §7.2)")
+	require.NotContains(t, rr.Body.String(), st.idp.URL, "trusted issuers are not disclosed")
+
+	// The IdP has no trusted issuers, so it advertises neither.
+	rr = httptest.NewRecorder()
+	st.idpServer.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	require.NotContains(t, rr.Body.String(), "authorization_grant_profiles_supported")
+	require.NotContains(t, rr.Body.String(), oauth2.GrantTypeJWTBearer)
+}
+
+func TestValidateIDJAGBearerConfig(t *testing.T) {
+	ok := grants.IDJAGTrustedIssuer{Issuer: "https://idp.example", ConnectorID: "okta"}
+	require.NoError(t, grants.ValidateIDJAGBearerConfig(nil))
+	require.NoError(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok}}))
+
+	for name, ti := range map[string]grants.IDJAGTrustedIssuer{
+		"http issuer":       {Issuer: "http://idp.example", ConnectorID: "okta"},
+		"no connector":      {Issuer: "https://idp.example"},
+		"unknown alg":       {Issuer: "https://idp.example", ConnectorID: "okta", SigningAlgs: []string{"HS256"}},
+		"relative resource": {Issuer: "https://idp.example", ConnectorID: "okta", AllowedResources: []string{"/mcp"}},
+	} {
+		require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ti}}), name)
+	}
+	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok, ok}}), "duplicate")
+	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{}), "empty")
+}

@@ -1,0 +1,532 @@
+package grants
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/dexidp/dex/connector"
+	"github.com/dexidp/dex/server/connectors"
+	"github.com/dexidp/dex/server/oauth2"
+	"github.com/dexidp/dex/server/tokens"
+	"github.com/dexidp/dex/storage"
+)
+
+// IDJAGTrustedIssuer is an identity provider whose ID-JAGs dex accepts through
+// the JWT bearer grant, acting as the Resource Authorization Server of
+// draft-ietf-oauth-identity-assertion-authz-grant.
+type IDJAGTrustedIssuer struct {
+	// Issuer is the IdP's issuer identifier, compared exactly with the iss claim.
+	Issuer string
+	// JWKSURI is where the IdP's signing keys are published. Empty means read
+	// jwks_uri from the issuer's OpenID Connect discovery document.
+	JWKSURI string
+	// ConnectorID is the connector the IdP's users sign in through. The ID-JAG's
+	// sub becomes that connector's user ID, so the tokens dex issues name the
+	// same user an interactive login through the connector would, and the
+	// connector's grant types and the client's allowed connectors still apply.
+	ConnectorID string
+	// AllowedClientIDs, when set, limits the clients that may present this
+	// issuer's ID-JAGs. A client outside the list gets access_denied.
+	AllowedClientIDs []string
+	// AllowedResources lists the resources (RFC 8707) dex governs for this
+	// issuer. An ID-JAG naming any other resource is refused; one that names an
+	// allowed resource yields an access token whose aud is that resource.
+	AllowedResources []string
+	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and
+	// ES256, as the draft requires and recommends.
+	SigningAlgs []string
+}
+
+// IDJAGBearerConfig enables the JWT bearer grant for ID-JAGs.
+type IDJAGBearerConfig struct {
+	TrustedIssuers []IDJAGTrustedIssuer
+	// MaxAssertionLifetime refuses ID-JAGs whose exp is further than this past
+	// their iat. Defaults to 10 minutes; the draft recommends the IdP issue
+	// them for about 5.
+	MaxAssertionLifetime time.Duration
+	// ClockSkew tolerates small differences between the IdP's clock and dex's.
+	// Defaults to 30 seconds.
+	ClockSkew time.Duration
+}
+
+// ID-JAG bearer rejection reasons, used in logs and the rejection metric.
+const (
+	idJAGBearerMissingAssertion   = "missing_assertion"
+	idJAGBearerMalformed          = "malformed"
+	idJAGBearerWrongType          = "wrong_typ"
+	idJAGBearerUntrustedIssuer    = "untrusted_issuer"
+	idJAGBearerIssuerUnavailable  = "issuer_unavailable"
+	idJAGBearerBadSignature       = "bad_signature"
+	idJAGBearerWrongAudience      = "wrong_audience"
+	idJAGBearerExpired            = "expired"
+	idJAGBearerNotYetValid        = "not_yet_valid"
+	idJAGBearerTooLong            = "lifetime_too_long"
+	idJAGBearerMissingClaim       = "missing_claim"
+	idJAGBearerReplayed           = "replayed"
+	idJAGBearerClientMismatch     = "client_mismatch"
+	idJAGBearerClientNotAllowed   = "client_not_allowed"
+	idJAGBearerUnauthenticated    = "client_not_authenticated"
+	idJAGBearerUnsupportedCnf     = "unsupported_cnf"
+	idJAGBearerResourceNotAllowed = "resource_not_allowed"
+	idJAGBearerScopeNotGranted    = "scope_not_granted"
+)
+
+// IDJAGBearerMetrics counts ID-JAG bearer grant requests. A nil value records
+// nothing.
+type IDJAGBearerMetrics struct {
+	requests   *prometheus.CounterVec
+	rejections *prometheus.CounterVec
+}
+
+// NewIDJAGBearerMetrics creates the counters and registers them with reg.
+func NewIDJAGBearerMetrics(reg prometheus.Registerer) *IDJAGBearerMetrics {
+	m := &IDJAGBearerMetrics{
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dex_id_jag_bearer_requests_total",
+			Help: "Total number of JWT bearer grant requests presenting an ID-JAG, by result.",
+		}, []string{"result"}),
+		rejections: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "dex_id_jag_bearer_rejections_total",
+			Help: "Total number of refused ID-JAG bearer grant requests, by reason.",
+		}, []string{"reason"}),
+	}
+	reg.MustRegister(m.requests, m.rejections)
+	return m
+}
+
+func (m *IDJAGBearerMetrics) issued() {
+	if m != nil {
+		m.requests.WithLabelValues("issued").Inc()
+	}
+}
+
+func (m *IDJAGBearerMetrics) rejected(reason string) {
+	if m != nil {
+		m.requests.WithLabelValues("rejected").Inc()
+		m.rejections.WithLabelValues(reason).Inc()
+	}
+}
+
+// stringOrList is a JWT claim that may be a single string or an array.
+type stringOrList []string
+
+func (s *stringOrList) UnmarshalJSON(b []byte) error {
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil {
+		*s = stringOrList{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil {
+		return err
+	}
+	*s = many
+	return nil
+}
+
+// presentedIDJAG is the claim set of an ID-JAG presented to dex. It reads the
+// fields a Resource Authorization Server acts on; aud and resource may be a
+// string or an array.
+type presentedIDJAG struct {
+	Issuer        string          `json:"iss"`
+	Subject       string          `json:"sub"`
+	Audience      stringOrList    `json:"aud"`
+	ClientID      string          `json:"client_id"`
+	JWTID         string          `json:"jti"`
+	Expiry        int64           `json:"exp"`
+	IssuedAt      int64           `json:"iat"`
+	Resource      stringOrList    `json:"resource"`
+	Scope         string          `json:"scope"`
+	Email         string          `json:"email"`
+	EmailVerified *bool           `json:"email_verified"`
+	Name          string          `json:"name"`
+	PreferredUser string          `json:"preferred_username"`
+	Groups        []string        `json:"groups"`
+	AuthTime      int64           `json:"auth_time"`
+	Confirmation  json.RawMessage `json:"cnf"`
+}
+
+// trustedIDJAGIssuer is a configured issuer with its lazily built verifier.
+type trustedIDJAGIssuer struct {
+	IDJAGTrustedIssuer
+
+	mu     sync.Mutex
+	keySet oidc.KeySet
+}
+
+// keys returns the issuer's key set, discovering jwks_uri on first use. A
+// discovery failure is retried on the next request.
+func (t *trustedIDJAGIssuer) keys(ctx context.Context) (oidc.KeySet, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.keySet != nil {
+		return t.keySet, nil
+	}
+	// The key set outlives this request: it refreshes keys in the background.
+	bg := context.WithoutCancel(ctx)
+	jwksURI := t.JWKSURI
+	if jwksURI == "" {
+		provider, err := oidc.NewProvider(bg, t.Issuer)
+		if err != nil {
+			return nil, fmt.Errorf("discover %s: %w", t.Issuer, err)
+		}
+		var meta struct {
+			JWKSURI string `json:"jwks_uri"`
+		}
+		if err := provider.Claims(&meta); err != nil || meta.JWKSURI == "" {
+			return nil, fmt.Errorf("discover %s: no jwks_uri", t.Issuer)
+		}
+		jwksURI = meta.JWKSURI
+	}
+	t.keySet = oidc.NewRemoteKeySet(bg, jwksURI)
+	return t.keySet, nil
+}
+
+func (t *trustedIDJAGIssuer) algs() []jose.SignatureAlgorithm {
+	names := t.SigningAlgs
+	if len(names) == 0 {
+		names = []string{string(jose.RS256), string(jose.ES256)}
+	}
+	algs := make([]jose.SignatureAlgorithm, len(names))
+	for i, n := range names {
+		algs[i] = jose.SignatureAlgorithm(n)
+	}
+	return algs
+}
+
+// replayCache remembers the ID-JAGs already redeemed until they expire. It is
+// per process: replicas behind a load balancer do not share it, so a replay can
+// still succeed once per replica within the assertion's lifetime.
+type replayCache struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+// firstUse records key until expiry and reports whether it was new.
+func (c *replayCache) firstUse(key string, expiry, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, exp := range c.seen {
+		if !now.Before(exp) {
+			delete(c.seen, k)
+		}
+	}
+	if _, ok := c.seen[key]; ok {
+		return false
+	}
+	c.seen[key] = expiry
+	return true
+}
+
+// jwtBearer serves the JWT bearer grant (RFC 7523) for ID-JAGs issued by a
+// trusted identity provider (draft-ietf-oauth-identity-assertion-authz-grant
+// §4.4): the enterprise IdP vouches for the user and the client, and dex issues
+// the access token without sending the user through its login.
+type jwtBearer struct {
+	issuer    *tokens.Issuer
+	issuerURL string
+	config    IDJAGBearerConfig
+	trusted   map[string]*trustedIDJAGIssuer
+	replays   *replayCache
+	metrics   *IDJAGBearerMetrics
+	now       func() time.Time
+	logger    *slog.Logger
+}
+
+func newJWTBearer(config *IDJAGBearerConfig, issuer *tokens.Issuer, issuerURL string, metrics *IDJAGBearerMetrics, now func() time.Time, logger *slog.Logger) *jwtBearer {
+	if config == nil {
+		return nil
+	}
+	g := &jwtBearer{
+		issuer:    issuer,
+		issuerURL: issuerURL,
+		config:    *config,
+		trusted:   make(map[string]*trustedIDJAGIssuer, len(config.TrustedIssuers)),
+		replays:   &replayCache{seen: map[string]time.Time{}},
+		metrics:   metrics,
+		now:       now,
+		logger:    logger,
+	}
+	if g.config.MaxAssertionLifetime == 0 {
+		g.config.MaxAssertionLifetime = 10 * time.Minute
+	}
+	if g.config.ClockSkew == 0 {
+		g.config.ClockSkew = 30 * time.Second
+	}
+	if g.now == nil {
+		g.now = time.Now
+	}
+	for _, t := range config.TrustedIssuers {
+		g.trusted[t.Issuer] = &trustedIDJAGIssuer{IDJAGTrustedIssuer: t}
+	}
+	return g
+}
+
+func (g *jwtBearer) GrantType() string { return oauth2.GrantTypeJWTBearer }
+
+// RequiresClientAuth is true: the draft requires the Resource Authorization
+// Server to reject an ID-JAG presented without client authentication unless it
+// is sender-constrained, which dex does not support.
+func (g *jwtBearer) RequiresClientAuth() bool { return true }
+
+// Scopes are checked against the ID-JAG in Authorize, where the grant is known.
+func (g *jwtBearer) ScopePolicy() ScopePolicy { return ScopePolicy{} }
+
+// ConnectorID is the connector of the ID-JAG's issuer, read before the
+// signature is checked so the endpoint can enforce the connector rules. An
+// unknown or unreadable issuer yields no connector; Authorize then refuses the
+// assertion.
+func (g *jwtBearer) ConnectorID(_ context.Context, req *Request, _ storage.Client) (string, *oauth2.Error) {
+	jws, err := jose.ParseSignedCompact(req.Assertion, allIDJAGAlgs)
+	if err != nil {
+		return "", nil
+	}
+	var claims struct {
+		Issuer string `json:"iss"`
+	}
+	if err := json.Unmarshal(jws.UnsafePayloadWithoutVerification(), &claims); err != nil {
+		return "", nil
+	}
+	if t, ok := g.trusted[claims.Issuer]; ok {
+		return t.ConnectorID, nil
+	}
+	return "", nil
+}
+
+// allIDJAGAlgs are the algorithms the parser accepts; each issuer narrows them.
+var allIDJAGAlgs = []jose.SignatureAlgorithm{
+	jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512,
+	jose.ES256, jose.ES384, jose.ES512, jose.EdDSA,
+}
+
+func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.Client, _ connectors.Connector) (Responder, error) {
+	logAttrs := []any{"client_id", client.ID}
+	reject := func(reason string, oerr *oauth2.Error, attrs ...any) error {
+		g.logger.InfoContext(ctx, "ID-JAG bearer grant rejected", append(append(logAttrs, "reason", reason), attrs...)...)
+		g.metrics.rejected(reason)
+		return oerr
+	}
+	invalidGrant := func(desc string) *oauth2.Error {
+		return &oauth2.Error{Type: oauth2.InvalidGrant, Description: desc, Status: http.StatusBadRequest}
+	}
+
+	// A public client, or one without a secret, has not authenticated.
+	if client.Public || client.Secret == "" {
+		return nil, reject(idJAGBearerUnauthenticated, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Client authentication is required.", Status: http.StatusUnauthorized})
+	}
+	if req.Assertion == "" {
+		return nil, reject(idJAGBearerMissingAssertion, &oauth2.Error{Type: oauth2.InvalidRequest, Description: "Missing assertion.", Status: http.StatusBadRequest})
+	}
+
+	jws, err := jose.ParseSignedCompact(req.Assertion, allIDJAGAlgs)
+	if err != nil || len(jws.Signatures) != 1 {
+		return nil, reject(idJAGBearerMalformed, invalidGrant("The assertion is not a signed JWT."))
+	}
+	if typ, _ := jws.Signatures[0].Protected.ExtraHeaders[jose.HeaderType].(string); !isIDJAGType(typ) {
+		return nil, reject(idJAGBearerWrongType, invalidGrant("The assertion is not an ID-JAG."), "typ", typ)
+	}
+
+	var unverified presentedIDJAG
+	if err := json.Unmarshal(jws.UnsafePayloadWithoutVerification(), &unverified); err != nil {
+		return nil, reject(idJAGBearerMalformed, invalidGrant("The assertion's claims are malformed."))
+	}
+	trusted, ok := g.trusted[unverified.Issuer]
+	if !ok {
+		return nil, reject(idJAGBearerUntrustedIssuer, invalidGrant("The assertion's issuer is not trusted."), "iss", unverified.Issuer)
+	}
+	logAttrs = append(logAttrs, "iss", trusted.Issuer, "connector_id", trusted.ConnectorID)
+
+	if !slices.Contains(trusted.algs(), jose.SignatureAlgorithm(jws.Signatures[0].Protected.Algorithm)) {
+		return nil, reject(idJAGBearerBadSignature, invalidGrant("The assertion's signature algorithm is not accepted."), "alg", jws.Signatures[0].Protected.Algorithm)
+	}
+	keys, err := trusted.keys(ctx)
+	if err != nil {
+		g.logger.ErrorContext(ctx, "ID-JAG issuer keys unavailable", append(logAttrs, "err", err)...)
+		g.metrics.rejected(idJAGBearerIssuerUnavailable)
+		return nil, &oauth2.Error{Type: oauth2.TemporarilyUnavailable, Description: "The assertion's issuer cannot be reached.", Status: http.StatusServiceUnavailable, RetryAfter: 30 * time.Second}
+	}
+	payload, err := keys.VerifySignature(ctx, req.Assertion)
+	if err != nil {
+		return nil, reject(idJAGBearerBadSignature, invalidGrant("The assertion's signature is invalid."), "err", err)
+	}
+	var claims presentedIDJAG
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, reject(idJAGBearerMalformed, invalidGrant("The assertion's claims are malformed."))
+	}
+	logAttrs = append(logAttrs, "sub", claims.Subject, "jti", claims.JWTID)
+
+	// aud MUST be dex's issuer identifier, and only that (draft §4.4).
+	if len(claims.Audience) != 1 || claims.Audience[0] != g.issuerURL {
+		return nil, reject(idJAGBearerWrongAudience, invalidGrant("The assertion is not intended for this authorization server."), "aud", []string(claims.Audience))
+	}
+	if claims.Subject == "" || claims.ClientID == "" || claims.JWTID == "" || claims.Expiry == 0 || claims.IssuedAt == 0 {
+		return nil, reject(idJAGBearerMissingClaim, invalidGrant("The assertion lacks a required claim (sub, client_id, jti, exp or iat)."))
+	}
+	now := g.now()
+	expiry, issuedAt := time.Unix(claims.Expiry, 0), time.Unix(claims.IssuedAt, 0)
+	if !now.Before(expiry.Add(g.config.ClockSkew)) {
+		return nil, reject(idJAGBearerExpired, invalidGrant("The assertion has expired."))
+	}
+	if issuedAt.After(now.Add(g.config.ClockSkew)) {
+		return nil, reject(idJAGBearerNotYetValid, invalidGrant("The assertion was issued in the future."))
+	}
+	if expiry.Sub(issuedAt) > g.config.MaxAssertionLifetime {
+		return nil, reject(idJAGBearerTooLong, invalidGrant("The assertion's lifetime is longer than allowed."))
+	}
+	// A key-bound ID-JAG needs proof of possession, which dex cannot check.
+	if len(claims.Confirmation) > 0 && string(claims.Confirmation) != "null" {
+		return nil, reject(idJAGBearerUnsupportedCnf, invalidGrant("Sender-constrained assertions are not supported."))
+	}
+	// The client_id claim must name the authenticated client (draft §4.4).
+	if claims.ClientID != client.ID {
+		return nil, reject(idJAGBearerClientMismatch, invalidGrant("The assertion was issued to another client."), "assertion_client_id", claims.ClientID)
+	}
+	if len(trusted.AllowedClientIDs) > 0 && !slices.Contains(trusted.AllowedClientIDs, client.ID) {
+		return nil, reject(idJAGBearerClientNotAllowed, &oauth2.Error{Type: oauth2.AccessDenied, Description: "This client may not use assertions from this issuer.", Status: http.StatusBadRequest})
+	}
+	for _, r := range claims.Resource {
+		if !slices.Contains(trusted.AllowedResources, r) {
+			return nil, reject(idJAGBearerResourceNotAllowed, invalidGrant("The assertion names a resource this server does not govern."), "resource", r)
+		}
+	}
+
+	scopes, oerr := grantedIDJAGScopes(req.Scopes, claims.Scope)
+	if oerr != nil {
+		return nil, reject(idJAGBearerScopeNotGranted, oerr, "requested_scope", req.Scopes, "assertion_scope", claims.Scope)
+	}
+
+	// Redeem once. Checked last, so an assertion refused for another reason
+	// can still be fixed and retried by the client.
+	if !g.replays.firstUse(trusted.Issuer+"\x00"+claims.JWTID, expiry.Add(g.config.ClockSkew), now) {
+		return nil, reject(idJAGBearerReplayed, invalidGrant("The assertion has already been used."))
+	}
+
+	identity := connector.Identity{
+		UserID:            claims.Subject,
+		Username:          claims.Name,
+		PreferredUsername: claims.PreferredUser,
+		Email:             claims.Email,
+		Groups:            claims.Groups,
+	}
+	if claims.EmailVerified != nil {
+		identity.EmailVerified = *claims.EmailVerified
+	}
+	auth := tokens.Authorization{
+		Client:      client,
+		Claims:      tokens.ClaimsFromIdentity(identity),
+		Scopes:      scopes,
+		ConnectorID: trusted.ConnectorID,
+		Resources:   claims.Resource,
+	}
+	if claims.AuthTime != 0 {
+		auth.AuthTime = time.Unix(claims.AuthTime, 0)
+	}
+
+	// The draft says a Resource Authorization Server SHOULD NOT return a refresh
+	// token: the client gets a fresh ID-JAG from the IdP, which can re-evaluate
+	// its policy. No ID token either: the user did not sign in here.
+	accessToken, accessExpiry, err := g.issuer.SignAccessToken(ctx, auth)
+	if err != nil {
+		g.logger.ErrorContext(ctx, "ID-JAG bearer grant failed to sign the access token", append(logAttrs, "err", err)...)
+		return nil, &oauth2.Error{Type: oauth2.ServerError, Status: http.StatusInternalServerError}
+	}
+	g.metrics.issued()
+	g.logger.InfoContext(ctx, "ID-JAG bearer grant issued an access token", append(logAttrs, "scope", scopes, "resource", []string(claims.Resource))...)
+
+	return tokens.Response{
+		AccessToken: accessToken,
+		TokenType:   "bearer",
+		ExpiresIn:   int(accessExpiry.Sub(g.now()).Seconds()),
+		// The draft requires the granted scope in the response.
+		Scope: strings.Join(scopes, " "),
+	}, nil
+}
+
+// isIDJAGType accepts the ID-JAG typ, case-insensitively and with the
+// "application/" prefix RFC 7515 §4.1.9 allows.
+func isIDJAGType(typ string) bool {
+	typ = strings.ToLower(typ)
+	return typ == oauth2.JWTTypeIDJAG || typ == "application/"+oauth2.JWTTypeIDJAG
+}
+
+// idJAGGrantableScopes are the scopes dex itself can grant. Other scopes in an
+// ID-JAG (an API's own scopes) mean something only to that API, so dex does not
+// put them in its token.
+var idJAGGrantableScopes = []string{
+	tokens.ScopeOpenID, tokens.ScopeEmail, tokens.ScopeProfile, tokens.ScopeGroups, tokens.ScopeFederatedID,
+}
+
+// grantedIDJAGScopes decides the token's scopes. A requested scope must be in the
+// ID-JAG's scope claim, when there is one; with no scope requested, the ID-JAG's
+// scopes are used. Only scopes dex can grant are kept.
+func grantedIDJAGScopes(requested []string, assertionScope string) ([]string, *oauth2.Error) {
+	assertion := strings.Fields(assertionScope)
+	if len(requested) == 0 {
+		requested = assertion
+	} else if assertionScope != "" {
+		for _, s := range requested {
+			if !slices.Contains(assertion, s) {
+				return nil, &oauth2.Error{Type: oauth2.InvalidScope, Description: fmt.Sprintf("Scope %q is not granted by the assertion.", s), Status: http.StatusBadRequest}
+			}
+		}
+	}
+	var granted []string
+	for _, s := range requested {
+		if slices.Contains(idJAGGrantableScopes, s) && !slices.Contains(granted, s) {
+			granted = append(granted, s)
+		}
+	}
+	return granted, nil
+}
+
+// ValidateIDJAGBearerConfig checks a configuration before the server starts.
+func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
+	if c == nil {
+		return nil
+	}
+	if len(c.TrustedIssuers) == 0 {
+		return errors.New("ID-JAG bearer grant: at least one trusted issuer is required")
+	}
+	seen := map[string]bool{}
+	for _, t := range c.TrustedIssuers {
+		u, err := url.Parse(t.Issuer)
+		if err != nil || u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) || u.Host == "" {
+			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q must be an https URL", t.Issuer)
+		}
+		if seen[t.Issuer] {
+			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q is listed twice", t.Issuer)
+		}
+		seen[t.Issuer] = true
+		if t.ConnectorID == "" {
+			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q needs a connectorID", t.Issuer)
+		}
+		for _, alg := range t.SigningAlgs {
+			if !slices.Contains(allIDJAGAlgs, jose.SignatureAlgorithm(alg)) {
+				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: unsupported signing algorithm %q", t.Issuer, alg)
+			}
+		}
+		for _, r := range t.AllowedResources {
+			if !validResource(r) {
+				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: resource %q must be an absolute URI without a fragment", t.Issuer, r)
+			}
+		}
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}

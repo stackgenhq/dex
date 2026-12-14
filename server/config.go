@@ -109,6 +109,12 @@ type Config struct {
 
 	// IDJAG enables issuing ID-JAGs through token exchange. Nil disables it.
 	IDJAG *grants.IDJAGConfig
+
+	// IDJAGBearer enables the JWT bearer grant (RFC 7523) for ID-JAGs issued by
+	// the trusted identity providers it lists, so dex can act as the Resource
+	// Authorization Server of an enterprise-managed authorization flow. Nil
+	// disables it.
+	IDJAGBearer *grants.IDJAGBearerConfig
 }
 
 // WebConfig holds the server's frontend templates and asset configuration.
@@ -206,6 +212,9 @@ func normalizeConfig(c *Config) (resolvedConfig, error) {
 	if c.IDJAG != nil && !slices.Contains(grantTypes, oauth2.GrantTypeTokenExchange) {
 		return resolvedConfig{}, errors.New("server: ID-JAG requires the token exchange grant")
 	}
+	if err := grants.ValidateIDJAGBearerConfig(c.IDJAGBearer); err != nil {
+		return resolvedConfig{}, fmt.Errorf("server: %w", err)
+	}
 
 	static, theme, robots, tmpls, err := templates.LoadWebConfig(webConfig(c))
 	if err != nil {
@@ -261,6 +270,9 @@ func supportedTypes(c *Config) (map[string]bool, []string, error) {
 
 	if c.PasswordConnector != "" {
 		allGrants[oauth2.GrantTypePassword] = true
+	}
+	if c.IDJAGBearer != nil {
+		allGrants[oauth2.GrantTypeJWTBearer] = true
 	}
 
 	var grantTypes []string

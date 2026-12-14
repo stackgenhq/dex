@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -135,6 +136,7 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		SessionsEnabled: c.SessionConfig != nil,
 		IDJAGEnabled:    c.IDJAG != nil,
 	}
+	s.discovery.IDJAGBearerEnabled = slices.Contains(rc.grantTypes, oauth2.GrantTypeJWTBearer)
 
 	if err := s.openConnectors(ctx, c); err != nil {
 		return nil, err
@@ -245,6 +247,15 @@ func instrumentHandler(registry *prometheus.Registry) func(string, http.Handler)
 	}
 }
 
+// idJAGBearerMetrics registers the ID-JAG bearer counters only when the grant
+// is configured.
+func idJAGBearerMetrics(c Config) *grants.IDJAGBearerMetrics {
+	if c.IDJAGBearer == nil || c.PrometheusRegistry == nil {
+		return nil
+	}
+	return grants.NewIDJAGBearerMetrics(c.PrometheusRegistry)
+}
+
 // idJAGMetrics registers the ID-JAG counters only when ID-JAG is enabled, so a
 // server without it exports no metrics that never move.
 func idJAGMetrics(c Config) *grants.IDJAGMetrics {
@@ -280,6 +291,9 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			SupportedGrantTypes: rc.grantTypes,
 			IDJAG:               c.IDJAG,
 			IDJAGMetrics:        idJAGMetrics(c),
+			IDJAGBearer:         c.IDJAGBearer,
+			IDJAGBearerMetrics:  idJAGBearerMetrics(c),
+			IssuerURL:           s.issuerURL.String(),
 		},
 		&userinfo.Handler{
 			Issuer: s.issuerURL.String(),

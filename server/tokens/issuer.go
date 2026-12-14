@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -97,18 +98,19 @@ func (i *Issuer) SignAccessToken(ctx context.Context, auth Authorization) (strin
 	if i.TypedAccessTokenClients[auth.Client.ID] {
 		typ = signer.TypeAccessToken
 	}
-	return i.signToken(ctx, auth, storage.NewID(), "", typ)
+	return i.signToken(ctx, auth, storage.NewID(), "", typ, auth.Resources)
 }
 
 // SignIDToken mints an ID token. accessToken/code, when set, contribute
 // at_hash/c_hash.
 func (i *Issuer) SignIDToken(ctx context.Context, auth Authorization, accessToken, code string) (string, time.Time, error) {
-	return i.signToken(ctx, auth, accessToken, code, "")
+	return i.signToken(ctx, auth, accessToken, code, "", nil)
 }
 
 // signToken mints a JWT with ID token claims and the given typ header, omitted
-// when typ is empty.
-func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken, code, typ string) (string, time.Time, error) {
+// when typ is empty. resources, when set, replace the audience and make the
+// client the authorized party.
+func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken, code, typ string, resources []string) (string, time.Time, error) {
 	issuedAt := i.now()
 	expiry := issuedAt.Add(i.idTokensValidFor)
 
@@ -190,6 +192,10 @@ func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken,
 
 	tok.Audience = GetAudience(clientID, auth.Scopes)
 	if len(tok.Audience) > 1 {
+		tok.AuthorizingParty = clientID
+	}
+	if len(resources) > 0 {
+		tok.Audience = Audience(slices.Clone(resources))
 		tok.AuthorizingParty = clientID
 	}
 

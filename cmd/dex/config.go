@@ -299,6 +299,29 @@ type OAuth2 struct {
 	PKCE PKCE `json:"pkce"`
 	// TokenExchange configuration
 	TokenExchange TokenExchange `json:"tokenExchange"`
+	// IDJAGTrustedIssuers lists the identity providers whose ID-JAGs dex
+	// accepts through the JWT bearer grant (urn:ietf:params:oauth:grant-type:jwt-bearer),
+	// acting as a Resource Authorization Server. Empty disables the grant.
+	IDJAGTrustedIssuers []IDJAGTrustedIssuer `json:"idJAGTrustedIssuers"`
+}
+
+// IDJAGTrustedIssuer is an identity provider whose ID-JAGs dex accepts.
+type IDJAGTrustedIssuer struct {
+	// Issuer is the IdP's issuer identifier, matched exactly against iss.
+	Issuer string `json:"issuer"`
+	// JWKSURI is where the IdP publishes its signing keys. Defaults to the
+	// jwks_uri in the issuer's OpenID Connect discovery document.
+	JWKSURI string `json:"jwksURI"`
+	// ConnectorID is the connector the IdP's users sign in through; the
+	// ID-JAG's sub is that connector's user ID.
+	ConnectorID string `json:"connectorID"`
+	// AllowedClientIDs limits the clients that may present this IdP's ID-JAGs.
+	// Empty allows any confidential client the ID-JAG names.
+	AllowedClientIDs []string `json:"allowedClientIDs"`
+	// AllowedResources lists the resources an ID-JAG from this IdP may name.
+	AllowedResources []string `json:"allowedResources"`
+	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and ES256.
+	SigningAlgs []string `json:"signingAlgs"`
 }
 
 // TokenExchange holds the token exchange (RFC 8693) configuration.

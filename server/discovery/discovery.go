@@ -32,6 +32,9 @@ type Handler struct {
 	PKCEMethods     []string
 	SessionsEnabled bool
 	IDJAGEnabled    bool
+	// IDJAGBearerEnabled advertises that dex accepts ID-JAGs through the JWT
+	// bearer grant (authorization_grant_profiles_supported).
+	IDJAGBearerEnabled bool
 
 	// Now is the clock, for tests. Defaults to time.Now.
 	Now func() time.Time
@@ -79,6 +82,10 @@ type Document struct {
 	// IdentityChainingTokenTypes advertises ID-JAG issuance
 	// (draft-ietf-oauth-identity-assertion-authz-grant §7.1).
 	IdentityChainingTokenTypes []string `json:"identity_chaining_requested_token_types_supported,omitempty"`
+	// AuthorizationGrantProfiles advertises accepting ID-JAGs as a Resource
+	// Authorization Server (draft-ietf-oauth-identity-assertion-authz-grant §7.2).
+	// It names no trusted issuer: which IdPs are trusted is not disclosed.
+	AuthorizationGrantProfiles []string `json:"authorization_grant_profiles_supported,omitempty"`
 }
 
 // Keys serves the JSON Web Key Set.
@@ -247,6 +254,9 @@ func (h *Handler) construct(ctx context.Context) (Document, error) {
 
 	if h.IDJAGEnabled {
 		d.IdentityChainingTokenTypes = []string{oauth2.TokenTypeIDJAG}
+	}
+	if h.IDJAGBearerEnabled {
+		d.AuthorizationGrantProfiles = []string{oauth2.GrantProfileIDJAG}
 	}
 
 	return d, err

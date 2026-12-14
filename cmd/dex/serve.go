@@ -436,6 +436,13 @@ func runServe(options serveOptions) error {
 			serverConfig.IDJAG.ValidFor = idJAGTokens
 		}
 	}
+	if len(c.OAuth2.IDJAGTrustedIssuers) > 0 {
+		serverConfig.IDJAGBearer = &grants.IDJAGBearerConfig{}
+		for _, t := range c.OAuth2.IDJAGTrustedIssuers {
+			serverConfig.IDJAGBearer.TrustedIssuers = append(serverConfig.IDJAGBearer.TrustedIssuers, grants.IDJAGTrustedIssuer(t))
+			logger.Info("config ID-JAG trusted issuer", "issuer", t.Issuer, "connector_id", t.ConnectorID)
+		}
+	}
 	refreshTokenPolicy, err := tokens.NewRefreshTokenPolicy(
 		logger,
 		c.Expiry.RefreshTokens.DisableRotation,

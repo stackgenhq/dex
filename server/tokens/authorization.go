@@ -27,6 +27,11 @@ type Authorization struct {
 	// that user happens to have open to tokens minted by the password, token
 	// exchange and client credentials grants — none of which joined it.
 	SessionID string
+
+	// Resources, when set, restrict the access token to these resources (RFC
+	// 8707): its aud is the resources and its azp the client. The ID token keeps
+	// the client as its audience, as OpenID Connect requires.
+	Resources []string
 }
 
 // TokenSet is what the /token endpoint returns for an Authorization.

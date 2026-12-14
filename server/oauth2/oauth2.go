@@ -31,7 +31,14 @@ const (
 	GrantTypeDeviceCode        = "urn:ietf:params:oauth:grant-type:device_code"
 	GrantTypeTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
 	GrantTypeClientCredentials = "client_credentials"
+	// GrantTypeJWTBearer is the JWT bearer authorization grant (RFC 7523 §2.1).
+	GrantTypeJWTBearer = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 )
+
+// GrantProfileIDJAG is the authorization grant profile a Resource Authorization
+// Server advertises when it accepts ID-JAGs through the JWT bearer grant
+// (draft-ietf-oauth-identity-assertion-authz-grant).
+const GrantProfileIDJAG = "urn:ietf:params:oauth:grant-profile:id-jag"
 
 // Token-exchange token types (RFC 8693 §3).
 const (
