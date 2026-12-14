@@ -36,6 +36,9 @@ type Handler struct {
 	// of a Client ID Metadata Document (client_id_metadata_document_supported),
 	// and that such a public client authenticates at /token with "none".
 	ClientIDMetadataDocuments bool
+	// IDJAGBearerEnabled advertises that dex accepts ID-JAGs through the JWT
+	// bearer grant (authorization_grant_profiles_supported).
+	IDJAGBearerEnabled bool
 
 	docOnce sync.Once
 	docData []byte
@@ -94,6 +97,10 @@ type Document struct {
 	// ClientIDMetadataDocumentSupported is omitted, rather than sent as false,
 	// when resolution is off.
 	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+	// AuthorizationGrantProfiles advertises accepting ID-JAGs as a Resource
+	// Authorization Server (draft-ietf-oauth-identity-assertion-authz-grant §7.2).
+	// It names no trusted issuer: which IdPs are trusted is not disclosed.
+	AuthorizationGrantProfiles []string `json:"authorization_grant_profiles_supported,omitempty"`
 }
 
 // OAuth2Metadata is the RFC 8414 OAuth 2.0 Authorization Server Metadata
@@ -117,6 +124,10 @@ type OAuth2Metadata struct {
 	// ClientIDMetadataDocumentSupported tells MCP clients they may use the URL
 	// of their metadata document as client_id instead of registering.
 	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+	// AuthorizationGrantProfiles advertises accepting ID-JAGs as a Resource
+	// Authorization Server (draft-ietf-oauth-identity-assertion-authz-grant §7.2).
+	// It names no trusted issuer: which IdPs are trusted is not disclosed.
+	AuthorizationGrantProfiles []string `json:"authorization_grant_profiles_supported,omitempty"`
 }
 
 // Keys serves the JSON Web Key Set.
@@ -235,6 +246,9 @@ func (h *Handler) Construct(ctx context.Context) Document {
 		d.ClientIDMetadataDocumentSupported = true
 		d.AuthMethods = append(d.AuthMethods, "none")
 	}
+	if h.IDJAGBearerEnabled {
+		d.AuthorizationGrantProfiles = []string{oauth2.GrantProfileIDJAG}
+	}
 
 	if h.SessionsEnabled {
 		d.EndSession = h.IssuerURL.AbsURL("/logout")
@@ -263,6 +277,9 @@ func (h *Handler) ConstructOAuth2Metadata() OAuth2Metadata {
 		CodeChallengeAlgs: h.PKCEMethods,
 		Scopes:            []string{"offline_access"},
 		AuthMethods:       []string{"client_secret_basic", "client_secret_post"},
+	}
+	if h.IDJAGBearerEnabled {
+		d.AuthorizationGrantProfiles = []string{oauth2.GrantProfileIDJAG}
 	}
 
 	for responseType := range h.ResponseTypes {

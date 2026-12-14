@@ -50,6 +50,9 @@ type Request struct {
 	SubjectTokenType   string
 	RequestedTokenType string
 
+	// JWT bearer grant (RFC 7523)
+	Assertion string
+
 	// refresh holds the refresh token the refresh grant looks up while resolving
 	// the connector, so it is fetched and decoded once and reused in Authorize.
 	refresh   *storage.RefreshToken
@@ -77,6 +80,7 @@ func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 		SubjectToken:       r.PostFormValue("subject_token"),
 		SubjectTokenType:   r.PostFormValue("subject_token_type"),
 		RequestedTokenType: r.PostFormValue("requested_token_type"),
+		Assertion:          r.PostFormValue("assertion"),
 	}
 
 	if id, secret, ok := r.BasicAuth(); ok {
@@ -161,6 +165,11 @@ type Handler struct {
 	Sessions            *session.Manager
 	SessionsEnabled     bool
 	SupportedGrantTypes []string
+	// IDJAGBearer enables the JWT bearer grant for ID-JAGs from trusted IdPs.
+	IDJAGBearer        *IDJAGBearerConfig
+	IDJAGBearerMetrics *IDJAGBearerMetrics
+	// IssuerURL is dex's issuer identifier, the audience an ID-JAG must carry.
+	IssuerURL string
 
 	grants map[string]Grant
 }
@@ -186,6 +195,9 @@ func (h *Handler) Mount(m router.Mux) {
 		&refresh{storage: h.Storage, issuer: h.Issuer, policy: h.RefreshPolicy, sessions: h.Sessions, sessionsEnabled: h.SessionsEnabled, now: h.Now, logger: h.Logger},
 		&deviceCode{storage: h.Storage, now: h.Now, logger: h.Logger},
 	)
+	if g := newJWTBearer(h.IDJAGBearer, h.Issuer, h.IssuerURL, h.IDJAGBearerMetrics, h.Now, h.Logger); g != nil {
+		h.register(h.SupportedGrantTypes, g)
+	}
 	m.HandleCORS("/token", h.handleToken)
 }
 

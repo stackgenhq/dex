@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -86,14 +87,24 @@ func (i *Issuer) IssueResponse(ctx context.Context, auth Authorization, code str
 // SignAccessToken mints an opaque-looking JWT access token. Dex's access token is
 // an ID token bound to a random value, so each access token is unique.
 func (i *Issuer) SignAccessToken(ctx context.Context, auth Authorization) (string, time.Time, error) {
-	return i.SignIDToken(ctx, auth, storage.NewID(), "")
+	return i.signToken(ctx, auth, storage.NewID(), "", auth.Resources)
 }
 
 // SignIDToken mints an ID token. accessToken/code, when set, contribute
 // at_hash/c_hash.
 func (i *Issuer) SignIDToken(ctx context.Context, auth Authorization, accessToken, code string) (string, time.Time, error) {
+	return i.signToken(ctx, auth, accessToken, code, nil)
+}
+
+// signToken mints a JWT with ID token claims. resources, when set, replace the
+// audience and make the client the authorized party.
+func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken, code string, resources []string) (string, time.Time, error) {
 	issuedAt := i.now()
-	expiry := issuedAt.Add(i.idTokensValidFor)
+	validFor := i.idTokensValidFor
+	if auth.ValidFor > 0 && auth.ValidFor < validFor {
+		validFor = auth.ValidFor
+	}
+	expiry := issuedAt.Add(validFor)
 
 	subjectString, err := GenSubject(auth.Claims.UserID, auth.ConnectorID)
 	if err != nil {
@@ -173,6 +184,10 @@ func (i *Issuer) SignIDToken(ctx context.Context, auth Authorization, accessToke
 
 	tok.Audience = GetAudience(clientID, auth.Scopes)
 	if len(tok.Audience) > 1 {
+		tok.AuthorizingParty = clientID
+	}
+	if len(resources) > 0 {
+		tok.Audience = Audience(slices.Clone(resources))
 		tok.AuthorizingParty = clientID
 	}
 

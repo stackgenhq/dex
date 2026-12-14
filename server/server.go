@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -136,6 +137,7 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 
 		ClientIDMetadataDocuments: c.ClientIDMetadataDocuments.Enabled,
 	}
+	s.discovery.IDJAGBearerEnabled = slices.Contains(rc.grantTypes, oauth2.GrantTypeJWTBearer)
 
 	if err := s.openConnectors(ctx, c); err != nil {
 		return nil, err
@@ -234,6 +236,15 @@ func instrumentHandler(registry *prometheus.Registry) func(string, http.Handler)
 	}
 }
 
+// idJAGBearerMetrics registers the ID-JAG bearer counters only when the grant
+// is configured.
+func idJAGBearerMetrics(c Config) *grants.IDJAGBearerMetrics {
+	if c.IDJAGBearer == nil || c.PrometheusRegistry == nil {
+		return nil
+	}
+	return grants.NewIDJAGBearerMetrics(c.PrometheusRegistry)
+}
+
 // mount wires every domain onto routes. Self-contained domains mount their own
 // routes through the router.Mux abstraction; this is the only place they are
 // wired in.
@@ -258,6 +269,9 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			Sessions:            sessions,
 			SessionsEnabled:     c.SessionConfig != nil,
 			SupportedGrantTypes: rc.grantTypes,
+			IDJAGBearer:         c.IDJAGBearer,
+			IDJAGBearerMetrics:  idJAGBearerMetrics(c),
+			IssuerURL:           s.issuerURL.String(),
 		},
 		&userinfo.Handler{
 			Issuer: s.issuerURL.String(),

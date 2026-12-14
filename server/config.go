@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/dexidp/dex/v2/server/authflow"
 	"github.com/dexidp/dex/v2/server/cimd"
+	"github.com/dexidp/dex/v2/server/grants"
 	"github.com/dexidp/dex/v2/server/mfa"
 	"github.com/dexidp/dex/v2/server/oauth2"
 	"github.com/dexidp/dex/v2/server/session"
@@ -110,6 +112,12 @@ type Config struct {
 
 	// DefaultMFAChain is applied to clients that don't specify their own mfaChain.
 	DefaultMFAChain []string
+
+	// IDJAGBearer enables the JWT bearer grant (RFC 7523) for ID-JAGs issued by
+	// the trusted identity providers it lists, so dex can act as the Resource
+	// Authorization Server of an enterprise-managed authorization flow. Nil
+	// disables it.
+	IDJAGBearer *grants.IDJAGBearerConfig
 }
 
 // WebConfig holds the server's frontend templates and asset configuration.
@@ -204,6 +212,12 @@ func normalizeConfig(c *Config) (resolvedConfig, error) {
 	if err != nil {
 		return resolvedConfig{}, err
 	}
+	if err := grants.ValidateIDJAGBearerConfig(c.IDJAGBearer); err != nil {
+		return resolvedConfig{}, fmt.Errorf("server: %w", err)
+	}
+	if c.IDJAGBearer != nil && !slices.Contains(grantTypes, oauth2.GrantTypeJWTBearer) {
+		return resolvedConfig{}, errors.New("server: ID-JAG trusted issuers require the " + oauth2.GrantTypeJWTBearer + " grant in the allowed grant types")
+	}
 
 	static, theme, robots, tmpls, err := templates.LoadWebConfig(webConfig(c))
 	if err != nil {
@@ -259,6 +273,9 @@ func supportedTypes(c *Config) (map[string]bool, []string, error) {
 
 	if c.PasswordConnector != "" {
 		allGrants[oauth2.GrantTypePassword] = true
+	}
+	if c.IDJAGBearer != nil {
+		allGrants[oauth2.GrantTypeJWTBearer] = true
 	}
 
 	var grantTypes []string
