@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	gosundheit "github.com/AppsFlyer/go-sundheit"
@@ -214,6 +215,15 @@ func normalizeConfig(c *Config) (resolvedConfig, error) {
 	}
 	if err := grants.ValidateIDJAGBearerConfig(c.IDJAGBearer); err != nil {
 		return resolvedConfig{}, fmt.Errorf("server: %w", err)
+	}
+	if c.IDJAGBearer != nil {
+		// draft-ietf-oauth-identity-assertion-authz-grant §9.4: an IdP does not
+		// redeem ID-JAGs it issued itself.
+		for _, t := range c.IDJAGBearer.TrustedIssuers {
+			if strings.TrimSuffix(t.Issuer, "/") == strings.TrimSuffix(c.Issuer, "/") {
+				return resolvedConfig{}, fmt.Errorf("server: ID-JAG trusted issuer %q is dex's own issuer", t.Issuer)
+			}
+		}
 	}
 	if c.IDJAGBearer != nil && !slices.Contains(grantTypes, oauth2.GrantTypeJWTBearer) {
 		return resolvedConfig{}, errors.New("server: ID-JAG trusted issuers require the " + oauth2.GrantTypeJWTBearer + " grant in the allowed grant types")

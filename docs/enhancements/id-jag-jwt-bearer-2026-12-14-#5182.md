@@ -120,6 +120,10 @@ oauth2:
       allowedResources: [https://mcp.acme.example/mcp]
       # Optional. Defaults to [RS256, ES256].
       signingAlgs: [RS256, ES256]
+      # Optional. For a multi-tenant issuer: the tenant claim it must carry.
+      tenant: ""
+      # Optional. Copy the ID-JAG's groups claim into tokens. Default false.
+      includeGroups: false
   # Optional. Lifetime of the access tokens issued for ID-JAGs, capped by
   # expiry.idTokens. Defaults to 1h.
   idJAGAccessTokens: 1h
@@ -164,9 +168,11 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
      `Retry-After`);
   6. `aud` is exactly Dex's issuer identifier (a one-element array is accepted);
   7. `sub`, `client_id`, `jti`, `exp` and `iat` are present;
-  8. `exp` is in the future and `iat` is not, within a 30 s skew, and
-     `exp - iat` is at most 10 minutes;
-  9. no `cnf`;
+  8. `exp` is in the future and `iat` and `nbf` (RFC 7523 §3) are not,
+     within a 30 s skew, and `exp - iat` is at most 10 minutes;
+  9. no `cnf`; the `tenant` claim equals the issuer's `tenant`, when one is
+     configured (§4.4.1); `authorization_details`, when present, is a JSON
+     array (none is granted, which §4.4.1 allows);
   10. `client_id` equals the authenticated client;
   11. the client is in `allowedClientIDs`, when set (`access_denied`);
   12. every `resource` value is in `allowedResources`;
@@ -189,8 +195,13 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 - Scopes: only scopes Dex can grant (`openid`, `email`, `profile`, `groups`,
   `federated:id`) go into the token. An API's own scopes in the ID-JAG mean
   something only at that API.
-- Claims: `email`, `email_verified`, `name`, `preferred_username`, `groups` and
-  `auth_time` are copied when present.
+- Claims: `email`, `email_verified`, `name`, `preferred_username` and
+  `auth_time` are copied when present. `groups` only when the issuer sets
+  `includeGroups`: groups often drive authorization, and an interactive login
+  through the connector may filter or drop them.
+- Startup fails when a trusted issuer is Dex's own issuer (§9.4: an IdP does
+  not redeem ID-JAGs it issued itself, which matters once DEP 4600 issuance is
+  enabled on the same server).
 - Discovery: `authorization_grant_profiles_supported:
   ["urn:ietf:params:oauth:grant-profile:id-jag"]`, and the grant type in
   `grant_types_supported`, when the grant is enabled. Trusted issuers are not
@@ -205,7 +216,7 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   `missing_assertion`, `malformed`, `wrong_typ`, `untrusted_issuer`,
   `issuer_unavailable`, `bad_signature`, `wrong_audience`, `expired`,
   `not_yet_valid`, `lifetime_too_long`, `missing_claim`, `replayed`,
-  `client_mismatch`, `client_not_allowed`, `client_not_authenticated`,
+  `client_mismatch`, `client_not_allowed`, `client_not_authenticated`, `wrong_tenant`,
   `unsupported_cnf`, `resource_not_allowed`, `scope_not_granted`.
 
 ### Risks and Mitigations

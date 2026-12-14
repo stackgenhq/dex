@@ -48,6 +48,14 @@ type IDJAGTrustedIssuer struct {
 	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and
 	// ES256, as the draft requires and recommends.
 	SigningAlgs []string
+	// Tenant pins a multi-tenant issuer to one tenant: the ID-JAG must carry
+	// this tenant claim (draft §4.4.1). Leave empty for a single-tenant issuer.
+	Tenant string
+	// IncludeGroups copies the ID-JAG's groups claim into the tokens. Off by
+	// default: groups often decide authorization, and an interactive login
+	// through the connector may filter or drop them, so an ID-JAG should not
+	// carry more than that login would.
+	IncludeGroups bool
 }
 
 // IDJAGBearerConfig enables the JWT bearer grant for ID-JAGs.
@@ -85,6 +93,7 @@ const (
 	idJAGBearerClientNotAllowed   = "client_not_allowed"
 	idJAGBearerUnauthenticated    = "client_not_authenticated"
 	idJAGBearerUnsupportedCnf     = "unsupported_cnf"
+	idJAGBearerWrongTenant        = "wrong_tenant"
 	idJAGBearerResourceNotAllowed = "resource_not_allowed"
 	idJAGBearerScopeNotGranted    = "scope_not_granted"
 )
@@ -161,7 +170,12 @@ type presentedIDJAG struct {
 	PreferredUser string          `json:"preferred_username"`
 	Groups        []string        `json:"groups"`
 	AuthTime      int64           `json:"auth_time"`
+	NotBefore     int64           `json:"nbf"`
+	Tenant        string          `json:"tenant"`
 	Confirmation  json.RawMessage `json:"cnf"`
+	// AuthorizationDetails (RFC 9396) is checked for shape only: dex grants
+	// none, which the draft allows (§4.4.1).
+	AuthorizationDetails json.RawMessage `json:"authorization_details"`
 }
 
 // trustedIDJAGIssuer is a configured issuer with its lazily built verifier.
@@ -391,12 +405,26 @@ func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.
 	if issuedAt.After(now.Add(g.config.ClockSkew)) {
 		return nil, reject(idJAGBearerNotYetValid, invalidGrant("The assertion was issued in the future."))
 	}
+	// RFC 7523 §3 item 5: an assertion is not accepted before its nbf.
+	if claims.NotBefore != 0 && time.Unix(claims.NotBefore, 0).After(now.Add(g.config.ClockSkew)) {
+		return nil, reject(idJAGBearerNotYetValid, invalidGrant("The assertion is not valid yet."))
+	}
 	if expiry.Sub(issuedAt) > g.config.MaxAssertionLifetime {
 		return nil, reject(idJAGBearerTooLong, invalidGrant("The assertion's lifetime is longer than allowed."))
 	}
 	// A key-bound ID-JAG needs proof of possession, which dex cannot check.
 	if len(claims.Confirmation) > 0 && string(claims.Confirmation) != "null" {
 		return nil, reject(idJAGBearerUnsupportedCnf, invalidGrant("Sender-constrained assertions are not supported."))
+	}
+	// A multi-tenant issuer is trusted for one tenant only (draft §4.4.1).
+	if trusted.Tenant != "" && claims.Tenant != trusted.Tenant {
+		return nil, reject(idJAGBearerWrongTenant, invalidGrant("The assertion is from a tenant this server does not trust."), "tenant", claims.Tenant)
+	}
+	if len(claims.AuthorizationDetails) > 0 && string(claims.AuthorizationDetails) != "null" {
+		var details []json.RawMessage
+		if err := json.Unmarshal(claims.AuthorizationDetails, &details); err != nil {
+			return nil, reject(idJAGBearerMalformed, invalidGrant("The assertion's authorization_details is not a JSON array."))
+		}
 	}
 	// The client_id claim must name the authenticated client (draft §4.4).
 	if claims.ClientID != client.ID {
@@ -427,7 +455,9 @@ func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.
 		Username:          claims.Name,
 		PreferredUsername: claims.PreferredUser,
 		Email:             claims.Email,
-		Groups:            claims.Groups,
+	}
+	if trusted.IncludeGroups {
+		identity.Groups = claims.Groups
 	}
 	if claims.EmailVerified != nil {
 		identity.EmailVerified = *claims.EmailVerified

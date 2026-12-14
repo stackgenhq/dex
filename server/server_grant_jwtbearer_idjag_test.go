@@ -168,6 +168,31 @@ func TestJWTBearerIDJAG(t *testing.T) {
 		require.Equal(t, "harness", claims["azp"], "the client is the authorized party")
 	})
 
+	t.Run("groups are copied only when the issuer opts in", func(t *testing.T) {
+		for _, include := range []bool{false, true} {
+			st := newIDJAGBearerSetup(t, func(ti *grants.IDJAGTrustedIssuer) { ti.IncludeGroups = include })
+			c := st.idJAGClaims()
+			c["scope"] = "openid groups"
+			c["groups"] = []string{"platform-admins"}
+			code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, c, oauth2.JWTTypeIDJAG), url.Values{"scope": {"openid groups"}})
+			require.Equal(t, http.StatusOK, code, body)
+			claims := accessTokenClaims(t, body["access_token"].(string))
+			if include {
+				require.Equal(t, []any{"platform-admins"}, claims["groups"])
+			} else {
+				require.Nil(t, claims["groups"], "an ID-JAG cannot grant groups unless the issuer is trusted for them")
+			}
+		}
+	})
+
+	t.Run("a pinned tenant is accepted", func(t *testing.T) {
+		st := newIDJAGBearerSetup(t, func(ti *grants.IDJAGTrustedIssuer) { ti.Tenant = "acme" })
+		c := st.idJAGClaims()
+		c["tenant"] = "acme"
+		code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, c, oauth2.JWTTypeIDJAG), nil)
+		require.Equal(t, http.StatusOK, code, body)
+	})
+
 	t.Run("a requested scope narrows the grant", func(t *testing.T) {
 		st := newIDJAGBearerSetup(t, nil)
 		code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, st.idJAGClaims(), oauth2.JWTTypeIDJAG), url.Values{"scope": {"openid"}})
@@ -229,6 +254,20 @@ func TestJWTBearerIDJAG(t *testing.T) {
 		}, wantCode: http.StatusUnauthorized, wantError: oauth2.InvalidClient, reason: "client_not_authenticated"},
 		{name: "wrong client secret", secret: "nope", wantCode: http.StatusUnauthorized, wantError: oauth2.InvalidClient},
 		{name: "malformed", mutate: nil, wantError: oauth2.InvalidGrant, reason: "malformed"},
+		{name: "before its nbf (RFC 7523 §3)", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["nbf"] = time.Now().Add(5 * time.Minute).Unix()
+		}, wantError: oauth2.InvalidGrant, reason: "not_yet_valid"},
+		{name: "another tenant of a pinned issuer", trusted: func(ti *grants.IDJAGTrustedIssuer) {
+			ti.Tenant = "acme"
+		}, mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["tenant"] = "evil-corp"
+		}, wantError: oauth2.InvalidGrant, reason: "wrong_tenant"},
+		{name: "no tenant from a pinned issuer", trusted: func(ti *grants.IDJAGTrustedIssuer) {
+			ti.Tenant = "acme"
+		}, wantError: oauth2.InvalidGrant, reason: "wrong_tenant"},
+		{name: "authorization_details not an array", mutate: func(_ *idJAGBearerSetup, c map[string]any) {
+			c["authorization_details"] = map[string]any{"type": "payment"}
+		}, wantError: oauth2.InvalidGrant, reason: "malformed"},
 	}
 	for _, tc := range refusals {
 		t.Run("refuses: "+tc.name, func(t *testing.T) {
@@ -351,6 +390,21 @@ func TestJWTBearerIDJAGNeedsTheGrantType(t *testing.T) {
 	}
 	_, err := normalizeConfig(&c)
 	require.ErrorContains(t, err, oauth2.GrantTypeJWTBearer)
+}
+
+func TestJWTBearerIDJAGRefusesOwnIssuer(t *testing.T) {
+	c := Config{
+		Issuer:            "https://dex.example/dex",
+		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode, oauth2.GrantTypeJWTBearer},
+		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+			{Issuer: "https://dex.example/dex/", ConnectorID: "okta"},
+		}},
+		Web:     WebConfig{Dir: "../web"},
+		Storage: memory.New(newLogger(t)),
+		Logger:  newLogger(t),
+	}
+	_, err := normalizeConfig(&c)
+	require.ErrorContains(t, err, "dex's own issuer", "draft §9.4: an IdP does not redeem its own ID-JAGs")
 }
 
 func TestValidateIDJAGBearerConfig(t *testing.T) {
