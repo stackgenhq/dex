@@ -491,8 +491,7 @@ func guardedTransport(cfg Config) http.RoundTripper {
 // the ranges that embed an IPv4 address (6to4, Teredo, NAT64) are refused
 // outright, since the embedded address can be internal.
 var specialUsePrefixes = func() []netip.Prefix {
-	var out []netip.Prefix
-	for _, p := range []string{
+	ranges := []string{
 		// IPv4
 		"0.0.0.0/8",       // "this network"
 		"10.0.0.0/8",      // private
@@ -528,7 +527,9 @@ var specialUsePrefixes = func() []netip.Prefix {
 		"fe80::/10",      // link local
 		"fec0::/10",      // deprecated site local
 		"ff00::/8",       // multicast
-	} {
+	}
+	out := make([]netip.Prefix, 0, len(ranges))
+	for _, p := range ranges {
 		out = append(out, netip.MustParsePrefix(p))
 	}
 	return out
