@@ -234,6 +234,15 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, grantType str
 		if !ok {
 			return true
 		}
+		// A metadata-document client asserted its own identity and proved
+		// nothing but control of a redirect URI, so it may only use the grants
+		// that run through that redirect: the code it received, and the
+		// refresh token issued for it.
+		if client.ClientIDMetadataDocument && grantType != oauth2.GrantTypeAuthorizationCode && grantType != oauth2.GrantTypeRefreshToken {
+			h.Logger.WarnContext(ctx, "grant not allowed for client metadata document client", "client_id", client.ID, "grant_type", grantType)
+			h.writeError(ctx, w, &oauth2.Error{Type: oauth2.UnauthorizedClient, Description: "This client may only use the authorization_code and refresh_token grants.", Status: http.StatusBadRequest})
+			return true
+		}
 	}
 
 	// 2. Validate the requested scopes.

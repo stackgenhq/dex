@@ -275,6 +275,24 @@ func TestResolveRefusals(t *testing.T) {
 	}
 }
 
+func TestResolveSlowDocumentTimesOut(t *testing.T) {
+	ds := newDocServer(t)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	id := ds.handle("/slow.json", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	r, _, _ := newTestResolver(t, ds, func(c *Config) { c.FetchTimeout = 100 * time.Millisecond })
+
+	start := time.Now()
+	_, err := r.Resolve(t.Context(), id)
+	require.ErrorIs(t, err, ErrUnreachable)
+	require.Less(t, time.Since(start), 2*time.Second, "the fetch timeout bounds the sign-in")
+}
+
 func TestResolveHostNotAllowed(t *testing.T) {
 	ds := newDocServer(t)
 	id := ds.serveDoc("/client.json", goodDoc, nil)

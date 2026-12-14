@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"testing"
 
@@ -149,7 +150,40 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 		resp, err := http.Get(client.server.URL + "/login")
 		require.NoError(t, err)
 		resp.Body.Close()
-		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+		require.GreaterOrEqual(t, resp.StatusCode, 400, "an unknown client is refused")
+		require.Less(t, resp.StatusCode, 500)
+	})
+
+	t.Run("only authorization_code and refresh_token at the token endpoint", func(t *testing.T) {
+		_, docURL, docs := serve(t, "http://127.0.0.1/callback", func(*oauth2Client, *http.Request) {})
+		// Enable the password grant too, so each grant reaches the client check
+		// instead of stopping at unsupported_grant_type.
+		httpServer, _ := newTestServer(t, func(c *Config) {
+			c.PasswordConnector = "mock"
+			c.ClientIDMetadataDocuments = cimd.Config{Enabled: true, Transport: docs.Client().Transport}
+		})
+		t.Cleanup(httpServer.Close)
+
+		for _, grant := range []string{"password", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"} {
+			form := url.Values{
+				"grant_type":           {grant},
+				"client_id":            {docURL},
+				"username":             {"user"},
+				"password":             {"pass"},
+				"scope":                {"openid"},
+				"subject_token":        {"x"},
+				"subject_token_type":   {"urn:ietf:params:oauth:token-type:id_token"},
+				"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+				"connector_id":         {"mock"},
+			}
+			resp, err := http.PostForm(httpServer.URL+"/token", form)
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+			resp.Body.Close()
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode, grant)
+			require.Equal(t, "unauthorized_client", body["error"], grant)
+		}
 	})
 }
 

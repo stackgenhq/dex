@@ -274,7 +274,7 @@ func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client
 	}
 
 	v, err, _ := r.group.Do(clientID, func() (any, error) {
-		// Detach from the caller: a cancelled sign-in must not poison the
+		// Detach from the caller: a canceled sign-in must not poison the
 		// result every concurrent caller waits on.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.FetchTimeout)
 		defer cancel()
