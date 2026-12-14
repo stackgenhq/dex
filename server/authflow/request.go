@@ -45,6 +45,9 @@ type redirectedAuthErr struct {
 	RedirectURI string
 	Type        string
 	Description string
+	// Issuer is sent as the iss parameter (RFC 9207), so a client talking to
+	// several authorization servers can tell which one answered.
+	Issuer string
 }
 
 func (err *redirectedAuthErr) Error() string { return err.Description }
@@ -55,6 +58,9 @@ func (err *redirectedAuthErr) Handler() http.Handler {
 		v := url.Values{}
 		v.Add("state", err.State)
 		v.Add("error", err.Type)
+		if err.Issuer != "" {
+			v.Add("iss", err.Issuer)
+		}
 		if err.Description != "" {
 			v.Add("error_description", err.Description)
 		}
@@ -81,11 +87,17 @@ func (err *redirectedAuthErr) Handler() http.Handler {
 // redirectWithError redirects back to the client with an OAuth2 error response.
 // Used for prompt=none when login or consent is required.
 func (h *Handler) redirectWithError(w http.ResponseWriter, r *http.Request, authReq *storage.AuthRequest, errType, description string) {
-	err := &redirectedAuthErr{State: authReq.State, RedirectURI: authReq.RedirectURI, Type: errType, Description: description}
+	err := &redirectedAuthErr{State: authReq.State, RedirectURI: authReq.RedirectURI, Type: errType, Description: description, Issuer: h.IssuerURL.String()}
 	err.Handler().ServeHTTP(w, r)
 }
 
 func validateRedirectURI(client storage.Client, redirectURI string) bool {
+	// Anyone can put a metadata document's URL in client_id, so the redirect
+	// must be one the document itself lists; the only leniency is the RFC 8252
+	// §7.3 port of a loopback URI it lists.
+	if client.ClientIDMetadataDocument {
+		return matchMetadataDocumentRedirectURI(client.RedirectURIs, redirectURI)
+	}
 	// Allow named RedirectURIs for both public and non-public clients.
 	// This is required to make PKCE-enabled web apps work when configured as public clients.
 	for _, uri := range client.RedirectURIs {
@@ -240,7 +252,7 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 
 	// From here on out, we want to redirect back to the client with an error.
 	newredirectedAuthErr := func(typ, format string, a ...interface{}) *redirectedAuthErr {
-		return &redirectedAuthErr{state, redirectURI, typ, fmt.Sprintf(format, a...)}
+		return &redirectedAuthErr{State: state, RedirectURI: redirectURI, Type: typ, Description: fmt.Sprintf(format, a...), Issuer: h.IssuerURL.String()}
 	}
 
 	if connectorID != "" {
@@ -411,4 +423,36 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 		},
 		HMACKey: storage.NewHMACKey(crypto.SHA256),
 	}, idTokenHintSubject, nil
+}
+
+// matchMetadataDocumentRedirectURI matches redirectURI against the redirect URIs
+// of a Client ID Metadata Document client: exactly, or, for a loopback URI the
+// document lists, with any port (RFC 8252 §7.3: native apps pick a free port at
+// run time). Scheme, host, path and query must still match.
+func matchMetadataDocumentRedirectURI(registered []string, redirectURI string) bool {
+	if slices.Contains(registered, redirectURI) {
+		return true
+	}
+	if !isLoopbackRedirectURI(redirectURI) {
+		return false
+	}
+	got, err := url.Parse(redirectURI)
+	if err != nil {
+		return false
+	}
+	for _, uri := range registered {
+		if !isLoopbackRedirectURI(uri) {
+			continue
+		}
+		want, err := url.Parse(uri)
+		if err != nil {
+			continue
+		}
+		if want.Scheme == got.Scheme && want.Hostname() == got.Hostname() &&
+			want.EscapedPath() == got.EscapedPath() && want.RawQuery == got.RawQuery &&
+			want.User == nil && got.User == nil && got.Fragment == "" {
+			return true
+		}
+	}
+	return false
 }

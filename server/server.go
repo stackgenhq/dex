@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/dexidp/dex/v2/pkg/featureflags"
 	"github.com/dexidp/dex/v2/server/authflow"
 	"github.com/dexidp/dex/v2/server/backchannel"
+	"github.com/dexidp/dex/v2/server/cimd"
 	"github.com/dexidp/dex/v2/server/connectors"
 	"github.com/dexidp/dex/v2/server/consent"
 	"github.com/dexidp/dex/v2/server/device"
@@ -90,9 +92,20 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		return nil, err
 	}
 
+	backing := c.Storage
+	if c.ClientIDMetadataDocuments.Enabled {
+		cimdConfig := c.ClientIDMetadataDocuments
+		cimdConfig.IssuerURL = c.Issuer
+		resolver, err := cimd.NewResolver(cimdConfig, c.Logger, prometheusRegisterer(c.PrometheusRegistry), rc.now)
+		if err != nil {
+			return nil, err
+		}
+		backing = cimd.WithClientIDMetadataDocuments(backing, resolver)
+	}
+
 	s := &Server{
 		issuerURL: rc.issuerURL,
-		storage:   newKeyCacher(c.Storage, rc.now),
+		storage:   newKeyCacher(backing, rc.now),
 		templates: rc.templates,
 		logger:    c.Logger,
 	}
@@ -123,7 +136,10 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		GrantTypes:      rc.grantTypes,
 		PKCEMethods:     c.PKCE.CodeChallengeMethodsSupported,
 		SessionsEnabled: c.SessionConfig != nil,
+
+		ClientIDMetadataDocuments: c.ClientIDMetadataDocuments.Enabled,
 	}
+	s.discovery.IDJAGBearerEnabled = slices.Contains(rc.grantTypes, oauth2.GrantTypeJWTBearer)
 
 	if err := s.openConnectors(ctx, c); err != nil {
 		return nil, err
@@ -222,6 +238,15 @@ func instrumentHandler(registry *prometheus.Registry) func(string, http.Handler)
 	}
 }
 
+// idJAGBearerMetrics registers the ID-JAG bearer counters only when the grant
+// is configured.
+func idJAGBearerMetrics(c Config) *grants.IDJAGBearerMetrics {
+	if c.IDJAGBearer == nil || c.PrometheusRegistry == nil {
+		return nil
+	}
+	return grants.NewIDJAGBearerMetrics(c.PrometheusRegistry)
+}
+
 // mount wires every domain onto routes. Self-contained domains mount their own
 // routes through the router.Mux abstraction; this is the only place they are
 // wired in.
@@ -246,6 +271,9 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 			Sessions:            sessions,
 			SessionsEnabled:     c.SessionConfig != nil,
 			SupportedGrantTypes: rc.grantTypes,
+			IDJAGBearer:         c.IDJAGBearer,
+			IDJAGBearerMetrics:  idJAGBearerMetrics(c),
+			IssuerURL:           s.issuerURL.String(),
 		},
 		&userinfo.Handler{
 			Issuer: s.issuerURL.String(),
@@ -402,4 +430,12 @@ func (s *Server) startGarbageCollection(ctx context.Context, frequency time.Dura
 // server still serves directly (e.g. /healthz).
 func (s *Server) renderError(r *http.Request, w http.ResponseWriter, status int, description string) {
 	templates.RenderError(s.templates, s.logger, r, w, status, description)
+}
+
+// prometheusRegisterer keeps a nil *Registry from becoming a non-nil interface.
+func prometheusRegisterer(r *prometheus.Registry) prometheus.Registerer {
+	if r == nil {
+		return nil
+	}
+	return r
 }

@@ -11,12 +11,14 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/dexidp/dex/v2/pkg/featureflags"
 	"github.com/dexidp/dex/v2/server"
+	"github.com/dexidp/dex/v2/server/cimd"
 	"github.com/dexidp/dex/v2/server/connectors"
 	"github.com/dexidp/dex/v2/server/signer"
 	"github.com/dexidp/dex/v2/storage"
@@ -260,6 +262,86 @@ type OAuth2 struct {
 	PasswordConnector string `json:"passwordConnector"`
 	// PKCE configuration
 	PKCE PKCE `json:"pkce"`
+	// ClientIDMetadataDocuments lets a client use the https URL of its Client
+	// ID Metadata Document as client_id, with no registration (the MCP
+	// authorization spec's recommended client identification).
+	ClientIDMetadataDocuments ClientIDMetadataDocuments `json:"clientIDMetadataDocuments"`
+	// IDJAGTrustedIssuers lists the identity providers whose ID-JAGs dex
+	// accepts through the JWT bearer grant (urn:ietf:params:oauth:grant-type:jwt-bearer),
+	// acting as a Resource Authorization Server. Empty disables the grant.
+	IDJAGTrustedIssuers []IDJAGTrustedIssuer `json:"idJAGTrustedIssuers"`
+	// IDJAGAccessTokens is the lifetime of access tokens issued for ID-JAGs, as
+	// a Go duration. Defaults to "1h", capped by expiry.idTokens.
+	IDJAGAccessTokens string `json:"idJAGAccessTokens"`
+}
+
+// IDJAGTrustedIssuer is an identity provider whose ID-JAGs dex accepts.
+type IDJAGTrustedIssuer struct {
+	// Issuer is the IdP's issuer identifier, matched exactly against iss.
+	Issuer string `json:"issuer"`
+	// JWKSURI is where the IdP publishes its signing keys. Defaults to the
+	// jwks_uri in the issuer's OpenID Connect discovery document.
+	JWKSURI string `json:"jwksURI"`
+	// ConnectorID is the connector the IdP's users sign in through; the
+	// ID-JAG's sub is that connector's user ID.
+	ConnectorID string `json:"connectorID"`
+	// AllowedClientIDs limits the clients that may present this IdP's ID-JAGs.
+	// Empty allows any confidential client the ID-JAG names.
+	AllowedClientIDs []string `json:"allowedClientIDs"`
+	// AllowedResources lists the resources an ID-JAG from this IdP may name.
+	AllowedResources []string `json:"allowedResources"`
+	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and ES256.
+	SigningAlgs []string `json:"signingAlgs"`
+	// Tenant pins a multi-tenant issuer to one tenant (the ID-JAG's tenant claim).
+	Tenant string `json:"tenant"`
+	// IncludeGroups copies the ID-JAG's groups claim into the tokens. Off by default.
+	IncludeGroups bool `json:"includeGroups"`
+}
+
+// ClientIDMetadataDocuments is the config for resolving Client ID Metadata
+// Documents (draft-ietf-oauth-client-id-metadata-document).
+type ClientIDMetadataDocuments struct {
+	// Enabled turns resolution on. Off by default.
+	Enabled bool `json:"enabled"`
+	// AllowedHosts limits the hosts documents are fetched from: exact names, or
+	// "*.example.com" for subdomains. Empty allows any public host.
+	AllowedHosts []string `json:"allowedHosts"`
+	// MaxDocumentBytes caps a document's size. Defaults to 5120.
+	MaxDocumentBytes int64 `json:"maxDocumentBytes"`
+	// FetchTimeout bounds one fetch, as a Go duration. Defaults to "5s".
+	FetchTimeout string `json:"fetchTimeout"`
+	// CacheTTL is how long a document without max-age is cached. Defaults to "5m".
+	CacheTTL string `json:"cacheTTL"`
+	// MaxCacheTTL caps the max-age a document may ask for. Defaults to "24h".
+	MaxCacheTTL string `json:"maxCacheTTL"`
+}
+
+// ToServerConfig parses the durations into the server's config.
+func (c ClientIDMetadataDocuments) ToServerConfig() (cimd.Config, error) {
+	out := cimd.Config{
+		Enabled:          c.Enabled,
+		AllowedHosts:     c.AllowedHosts,
+		MaxDocumentBytes: c.MaxDocumentBytes,
+	}
+	for _, d := range []struct {
+		name string
+		raw  string
+		dst  *time.Duration
+	}{
+		{"fetchTimeout", c.FetchTimeout, &out.FetchTimeout},
+		{"cacheTTL", c.CacheTTL, &out.CacheTTL},
+		{"maxCacheTTL", c.MaxCacheTTL, &out.MaxCacheTTL},
+	} {
+		if d.raw == "" {
+			continue
+		}
+		v, err := time.ParseDuration(d.raw)
+		if err != nil {
+			return cimd.Config{}, fmt.Errorf("invalid config value %q for oauth2.clientIDMetadataDocuments.%s: %v", d.raw, d.name, err)
+		}
+		*d.dst = v
+	}
+	return out, nil
 }
 
 // PKCE holds the PKCE (Proof Key for Code Exchange) configuration.

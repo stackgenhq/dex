@@ -9,13 +9,17 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	gosundheit "github.com/AppsFlyer/go-sundheit"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/dexidp/dex/v2/server/authflow"
+	"github.com/dexidp/dex/v2/server/cimd"
+	"github.com/dexidp/dex/v2/server/grants"
 	"github.com/dexidp/dex/v2/server/mfa"
 	"github.com/dexidp/dex/v2/server/oauth2"
 	"github.com/dexidp/dex/v2/server/session"
@@ -76,6 +80,11 @@ type Config struct {
 	// PKCE configuration
 	PKCE authflow.PKCEConfig
 
+	// ClientIDMetadataDocuments lets a client use the https URL of its Client
+	// ID Metadata Document as client_id, with no registration. Off unless
+	// Enabled is set.
+	ClientIDMetadataDocuments cimd.Config
+
 	GCFrequency time.Duration // Defaults to 5 minutes
 
 	// If specified, the server will use this function for determining time.
@@ -104,6 +113,12 @@ type Config struct {
 
 	// DefaultMFAChain is applied to clients that don't specify their own mfaChain.
 	DefaultMFAChain []string
+
+	// IDJAGBearer enables the JWT bearer grant (RFC 7523) for ID-JAGs issued by
+	// the trusted identity providers it lists, so dex can act as the Resource
+	// Authorization Server of an enterprise-managed authorization flow. Nil
+	// disables it.
+	IDJAGBearer *grants.IDJAGBearerConfig
 }
 
 // WebConfig holds the server's frontend templates and asset configuration.
@@ -198,6 +213,21 @@ func normalizeConfig(c *Config) (resolvedConfig, error) {
 	if err != nil {
 		return resolvedConfig{}, err
 	}
+	if err := grants.ValidateIDJAGBearerConfig(c.IDJAGBearer); err != nil {
+		return resolvedConfig{}, fmt.Errorf("server: %w", err)
+	}
+	if c.IDJAGBearer != nil {
+		// draft-ietf-oauth-identity-assertion-authz-grant §9.4: an IdP does not
+		// redeem ID-JAGs it issued itself.
+		for _, t := range c.IDJAGBearer.TrustedIssuers {
+			if strings.TrimSuffix(t.Issuer, "/") == strings.TrimSuffix(c.Issuer, "/") {
+				return resolvedConfig{}, fmt.Errorf("server: ID-JAG trusted issuer %q is dex's own issuer", t.Issuer)
+			}
+		}
+	}
+	if c.IDJAGBearer != nil && !slices.Contains(grantTypes, oauth2.GrantTypeJWTBearer) {
+		return resolvedConfig{}, errors.New("server: ID-JAG trusted issuers require the " + oauth2.GrantTypeJWTBearer + " grant in the allowed grant types")
+	}
 
 	static, theme, robots, tmpls, err := templates.LoadWebConfig(webConfig(c))
 	if err != nil {
@@ -253,6 +283,9 @@ func supportedTypes(c *Config) (map[string]bool, []string, error) {
 
 	if c.PasswordConnector != "" {
 		allGrants[oauth2.GrantTypePassword] = true
+	}
+	if c.IDJAGBearer != nil {
+		allGrants[oauth2.GrantTypeJWTBearer] = true
 	}
 
 	var grantTypes []string

@@ -685,6 +685,55 @@ func TestValidRedirectURI(t *testing.T) {
 			redirectURI: "http://localhost.localhost:8080/",
 			wantValid:   false,
 		},
+		// Client ID Metadata Document clients: only what the document lists,
+		// plus any port on a loopback URI it lists (RFC 8252 §7.3).
+		{
+			client:      cimdClient("https://app.example.com/oauth/callback", "http://127.0.0.1/callback"),
+			redirectURI: "https://app.example.com/oauth/callback",
+			wantValid:   true,
+		},
+		{
+			client:      cimdClient("https://app.example.com/oauth/callback", "http://127.0.0.1/callback"),
+			redirectURI: "http://127.0.0.1:53682/callback",
+			wantValid:   true,
+		},
+		{
+			// A mismatched redirect: a host the document does not list.
+			client:      cimdClient("https://app.example.com/oauth/callback"),
+			redirectURI: "https://attacker.example.net/oauth/callback",
+			wantValid:   false,
+		},
+		{
+			client:      cimdClient("https://app.example.com/oauth/callback"),
+			redirectURI: "https://app.example.com/oauth/other",
+			wantValid:   false,
+		},
+		{
+			// Unlike other public clients, no implicit loopback.
+			client:      cimdClient("https://app.example.com/oauth/callback"),
+			redirectURI: "http://localhost:8080/callback",
+			wantValid:   false,
+		},
+		{
+			client:      cimdClient("http://127.0.0.1/callback"),
+			redirectURI: "http://127.0.0.1:8080/other",
+			wantValid:   false,
+		},
+		{
+			client:      cimdClient("http://127.0.0.1/callback"),
+			redirectURI: "http://localhost:8080/callback",
+			wantValid:   false,
+		},
+		{
+			client:      cimdClient("http://127.0.0.1/callback"),
+			redirectURI: "http://127.0.0.1:8080/callback?next=x",
+			wantValid:   false,
+		},
+		{
+			client:      cimdClient("http://127.0.0.1/callback"),
+			redirectURI: oauth2.RedirectURIOOB,
+			wantValid:   false,
+		},
 	}
 	for _, test := range tests {
 		got := validateRedirectURI(test.client, test.redirectURI)
@@ -985,4 +1034,13 @@ func TestParseAuthorizationRequest_IDTokenHint(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "", hintSubject)
 	})
+}
+
+func cimdClient(redirectURIs ...string) storage.Client {
+	return storage.Client{
+		ID:                       "https://app.example.com/client.json",
+		Public:                   true,
+		RedirectURIs:             redirectURIs,
+		ClientIDMetadataDocument: true,
+	}
 }

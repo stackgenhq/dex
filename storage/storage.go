@@ -218,6 +218,13 @@ type Client struct {
 	// client_credentials grant. Kept separate from core Client fields to avoid mixing
 	// application identity (ID, secret, redirect URIs) with user-like identity attributes.
 	ClientCredentialsClaims *ClientCredentialsClaims `json:"clientCredentialsClaims,omitempty"`
+
+	// ClientIDMetadataDocument marks a client resolved from a Client ID
+	// Metadata Document (its ID is the document's https URL). Such a client is
+	// never stored: it lives in the resolver's cache. Its redirect URIs are
+	// matched strictly against the document, without the loopback leniency
+	// other public clients get.
+	ClientIDMetadataDocument bool `json:"-"`
 }
 
 // Refresh token lifetimes, the values Client.RefreshTokenLifetime accepts.

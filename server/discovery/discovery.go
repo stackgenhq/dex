@@ -32,6 +32,13 @@ type Handler struct {
 	GrantTypes      []string
 	PKCEMethods     []string
 	SessionsEnabled bool
+	// ClientIDMetadataDocuments advertises that client_id may be the https URL
+	// of a Client ID Metadata Document (client_id_metadata_document_supported),
+	// and that such a public client authenticates at /token with "none".
+	ClientIDMetadataDocuments bool
+	// IDJAGBearerEnabled advertises that dex accepts ID-JAGs through the JWT
+	// bearer grant (authorization_grant_profiles_supported).
+	IDJAGBearerEnabled bool
 
 	docOnce sync.Once
 	docData []byte
@@ -84,9 +91,18 @@ type Document struct {
 	Subjects                 []string `json:"subject_types_supported"`
 	IDTokenAlgs              []string `json:"id_token_signing_alg_values_supported"`
 	CodeChallengeAlgs        []string `json:"code_challenge_methods_supported"`
-	Scopes                   []string `json:"scopes_supported"`
-	AuthMethods              []string `json:"token_endpoint_auth_methods_supported"`
-	Claims                   []string `json:"claims_supported"`
+	// IssParameterSupported advertises RFC 9207: authorization responses carry iss.
+	IssParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
+	Scopes                []string `json:"scopes_supported"`
+	AuthMethods           []string `json:"token_endpoint_auth_methods_supported"`
+	Claims                []string `json:"claims_supported"`
+	// ClientIDMetadataDocumentSupported is omitted, rather than sent as false,
+	// when resolution is off.
+	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+	// AuthorizationGrantProfiles advertises accepting ID-JAGs as a Resource
+	// Authorization Server (draft-ietf-oauth-identity-assertion-authz-grant §7.2).
+	// It names no trusted issuer: which IdPs are trusted is not disclosed.
+	AuthorizationGrantProfiles []string `json:"authorization_grant_profiles_supported,omitempty"`
 }
 
 // OAuth2Metadata is the RFC 8414 OAuth 2.0 Authorization Server Metadata
@@ -105,8 +121,17 @@ type OAuth2Metadata struct {
 	GrantTypes        []string `json:"grant_types_supported"`
 	ResponseTypes     []string `json:"response_types_supported"`
 	CodeChallengeAlgs []string `json:"code_challenge_methods_supported,omitempty"`
-	Scopes            []string `json:"scopes_supported,omitempty"`
-	AuthMethods       []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	// IssParameterSupported advertises RFC 9207: authorization responses carry iss.
+	IssParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
+	Scopes                []string `json:"scopes_supported,omitempty"`
+	AuthMethods           []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	// ClientIDMetadataDocumentSupported tells MCP clients they may use the URL
+	// of their metadata document as client_id instead of registering.
+	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+	// AuthorizationGrantProfiles advertises accepting ID-JAGs as a Resource
+	// Authorization Server (draft-ietf-oauth-identity-assertion-authz-grant §7.2).
+	// It names no trusted issuer: which IdPs are trusted is not disclosed.
+	AuthorizationGrantProfiles []string `json:"authorization_grant_profiles_supported,omitempty"`
 }
 
 // Keys serves the JSON Web Key Set.
@@ -186,19 +211,20 @@ func (h *Handler) serveOAuth2Document(w http.ResponseWriter, r *http.Request) {
 // Construct builds the discovery document from the current configuration.
 func (h *Handler) Construct(ctx context.Context) Document {
 	d := Document{
-		Issuer:            h.IssuerURL.String(),
-		Auth:              h.IssuerURL.AbsURL("/auth"),
-		Token:             h.IssuerURL.AbsURL("/token"),
-		Keys:              h.IssuerURL.AbsURL("/keys"),
-		UserInfo:          h.IssuerURL.AbsURL("/userinfo"),
-		DeviceEndpoint:    h.IssuerURL.AbsURL("/device/code"),
-		Introspect:        h.IssuerURL.AbsURL("/token/introspect"),
-		Registration:      h.IssuerURL.AbsURL("/register"),
-		Subjects:          []string{"public"},
-		IDTokenAlgs:       []string{string(jose.RS256)},
-		CodeChallengeAlgs: h.PKCEMethods,
-		Scopes:            []string{"openid", "email", "groups", "profile", "offline_access"},
-		AuthMethods:       []string{"client_secret_basic", "client_secret_post"},
+		Issuer:                h.IssuerURL.String(),
+		Auth:                  h.IssuerURL.AbsURL("/auth"),
+		Token:                 h.IssuerURL.AbsURL("/token"),
+		Keys:                  h.IssuerURL.AbsURL("/keys"),
+		UserInfo:              h.IssuerURL.AbsURL("/userinfo"),
+		DeviceEndpoint:        h.IssuerURL.AbsURL("/device/code"),
+		Introspect:            h.IssuerURL.AbsURL("/token/introspect"),
+		Registration:          h.IssuerURL.AbsURL("/register"),
+		Subjects:              []string{"public"},
+		IDTokenAlgs:           []string{string(jose.RS256)},
+		CodeChallengeAlgs:     h.PKCEMethods,
+		IssParameterSupported: true,
+		Scopes:                []string{"openid", "email", "groups", "profile", "offline_access"},
+		AuthMethods:           []string{"client_secret_basic", "client_secret_post"},
 		Claims: []string{
 			"iss", "sub", "aud", "iat", "exp", "email", "email_verified",
 			"locale", "name", "preferred_username", "at_hash", "groups",
@@ -221,6 +247,14 @@ func (h *Handler) Construct(ctx context.Context) Document {
 
 	d.GrantTypes = h.GrantTypes
 
+	if h.ClientIDMetadataDocuments {
+		d.ClientIDMetadataDocumentSupported = true
+		d.AuthMethods = append(d.AuthMethods, "none")
+	}
+	if h.IDJAGBearerEnabled {
+		d.AuthorizationGrantProfiles = []string{oauth2.GrantProfileIDJAG}
+	}
+
 	if h.SessionsEnabled {
 		d.EndSession = h.IssuerURL.AbsURL("/logout")
 		d.BackchannelLogout = true
@@ -238,16 +272,20 @@ func (h *Handler) Construct(ctx context.Context) Document {
 // OIDC-specific fields.
 func (h *Handler) ConstructOAuth2Metadata() OAuth2Metadata {
 	d := OAuth2Metadata{
-		Issuer:            h.IssuerURL.String(),
-		Auth:              h.IssuerURL.AbsURL("/auth"),
-		Token:             h.IssuerURL.AbsURL("/token"),
-		Keys:              h.IssuerURL.AbsURL("/keys"),
-		DeviceEndpoint:    h.IssuerURL.AbsURL("/device/code"),
-		Introspect:        h.IssuerURL.AbsURL("/token/introspect"),
-		Registration:      h.IssuerURL.AbsURL("/register"),
-		CodeChallengeAlgs: h.PKCEMethods,
-		Scopes:            []string{"offline_access"},
-		AuthMethods:       []string{"client_secret_basic", "client_secret_post"},
+		Issuer:                h.IssuerURL.String(),
+		Auth:                  h.IssuerURL.AbsURL("/auth"),
+		Token:                 h.IssuerURL.AbsURL("/token"),
+		Keys:                  h.IssuerURL.AbsURL("/keys"),
+		DeviceEndpoint:        h.IssuerURL.AbsURL("/device/code"),
+		Introspect:            h.IssuerURL.AbsURL("/token/introspect"),
+		Registration:          h.IssuerURL.AbsURL("/register"),
+		CodeChallengeAlgs:     h.PKCEMethods,
+		IssParameterSupported: true,
+		Scopes:                []string{"offline_access"},
+		AuthMethods:           []string{"client_secret_basic", "client_secret_post"},
+	}
+	if h.IDJAGBearerEnabled {
+		d.AuthorizationGrantProfiles = []string{oauth2.GrantProfileIDJAG}
 	}
 
 	for responseType := range h.ResponseTypes {
@@ -256,6 +294,11 @@ func (h *Handler) ConstructOAuth2Metadata() OAuth2Metadata {
 	sort.Strings(d.ResponseTypes)
 
 	d.GrantTypes = h.GrantTypes
+
+	if h.ClientIDMetadataDocuments {
+		d.ClientIDMetadataDocumentSupported = true
+		d.AuthMethods = append(d.AuthMethods, "none")
+	}
 
 	return d
 }

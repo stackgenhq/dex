@@ -43,6 +43,7 @@ import (
 	"github.com/dexidp/dex/v2/server/apiserver"
 	"github.com/dexidp/dex/v2/server/authflow"
 	"github.com/dexidp/dex/v2/server/connectors"
+	"github.com/dexidp/dex/v2/server/grants"
 	"github.com/dexidp/dex/v2/server/mfa"
 	"github.com/dexidp/dex/v2/server/session"
 	"github.com/dexidp/dex/v2/server/signer"
@@ -370,6 +371,14 @@ func runServe(options serveOptions) error {
 		return fmt.Errorf("unknown signer type %q", c.Signer.Type)
 	}
 
+	cimdConfig, err := c.OAuth2.ClientIDMetadataDocuments.ToServerConfig()
+	if err != nil {
+		return err
+	}
+	if cimdConfig.Enabled {
+		logger.Info("config client id metadata documents", "enabled", true, "allowed_hosts", cimdConfig.AllowedHosts)
+	}
+
 	serverConfig := server.Config{
 		AllowedGrantTypes:      c.OAuth2.GrantTypes,
 		SupportedResponseTypes: c.OAuth2.ResponseTypes,
@@ -380,6 +389,7 @@ func runServe(options serveOptions) error {
 			Enforce:                       c.OAuth2.PKCE.Enforce,
 			CodeChallengeMethodsSupported: c.OAuth2.PKCE.CodeChallengeMethodsSupported,
 		},
+		ClientIDMetadataDocuments:  cimdConfig,
 		Headers:                    c.Web.Headers.ToHTTPHeader(),
 		AllowedOrigins:             c.Web.AllowedOrigins,
 		AllowedHeaders:             c.Web.AllowedHeaders,
@@ -412,6 +422,20 @@ func runServe(options serveOptions) error {
 		}
 		logger.Info("config device requests", "valid_for", deviceRequests)
 		serverConfig.DeviceRequestsValidFor = deviceRequests
+	}
+	if len(c.OAuth2.IDJAGTrustedIssuers) > 0 {
+		serverConfig.IDJAGBearer = &grants.IDJAGBearerConfig{}
+		if c.OAuth2.IDJAGAccessTokens != "" {
+			validFor, err := time.ParseDuration(c.OAuth2.IDJAGAccessTokens)
+			if err != nil {
+				return fmt.Errorf("invalid config value %q for oauth2.idJAGAccessTokens: %v", c.OAuth2.IDJAGAccessTokens, err)
+			}
+			serverConfig.IDJAGBearer.AccessTokenValidFor = validFor
+		}
+		for _, t := range c.OAuth2.IDJAGTrustedIssuers {
+			serverConfig.IDJAGBearer.TrustedIssuers = append(serverConfig.IDJAGBearer.TrustedIssuers, grants.IDJAGTrustedIssuer(t))
+			logger.Info("config ID-JAG trusted issuer", "issuer", t.Issuer, "connector_id", t.ConnectorID)
+		}
 	}
 	refreshTokenPolicy, err := tokens.NewRefreshTokenPolicy(
 		logger,

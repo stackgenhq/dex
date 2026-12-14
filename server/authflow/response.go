@@ -76,6 +76,7 @@ func (h *Handler) writeResponse(w http.ResponseWriter, r *http.Request, authReq 
 			}
 		}
 		v.Set("state", authReq.State)
+		v.Set("iss", h.IssuerURL.String())
 		if resp.idToken != "" {
 			v.Set("id_token", resp.idToken)
 		}
@@ -105,6 +106,9 @@ func (h *Handler) writeResponse(w http.ResponseWriter, r *http.Request, authReq 
 		q := u.Query()
 		q.Set("code", resp.code.ID)
 		q.Set("state", authReq.State)
+		// RFC 9207: name the issuer in every authorization response. The
+		// Client ID Metadata Document draft requires it (§7).
+		q.Set("iss", h.IssuerURL.String())
 		u.RawQuery = q.Encode()
 	}
 

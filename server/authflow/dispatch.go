@@ -11,6 +11,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/dexidp/dex/v2/server/cimd"
 	"github.com/dexidp/dex/v2/server/consent"
 	"github.com/dexidp/dex/v2/server/internal"
 	"github.com/dexidp/dex/v2/server/oauth2"
@@ -83,7 +84,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, authReq stora
 
 	// Consent: the "approved" verifier resolves it for this request; otherwise ask
 	// whether it can be skipped from persisted state.
-	if !consentApproved && !consent.Satisfied(ctx, h.Storage, h.SkipApproval, &authReq) {
+	if !consentApproved && !consent.Satisfied(ctx, h.Storage, h.skipApprovalFor(ctx, authReq.ClientID), &authReq) {
 		if prompt.None() {
 			h.redirectWithError(w, r, &authReq, oauth2.InteractionRequired, "User interaction required")
 			return
@@ -110,4 +111,21 @@ func (h *Handler) mfaRequired(ctx context.Context, clientID string) (bool, error
 		chain = h.DefaultMFAChain
 	}
 	return len(chain) > 0, nil
+}
+
+// skipApprovalFor applies the server-wide skipApprovalScreen setting, except to
+// a client identified by a Client ID Metadata Document. Anyone can mint such a
+// client by publishing a document, so the user always approves it once
+// (draft-ietf-oauth-client-id-metadata-document §10.6); a remembered approval
+// still applies. Only an id shaped like a document URL is looked up; if that
+// lookup fails, the user is asked.
+func (h *Handler) skipApprovalFor(ctx context.Context, clientID string) bool {
+	if !h.SkipApproval {
+		return false
+	}
+	if !cimd.IsClientIDURL(clientID) {
+		return true
+	}
+	client, err := h.Storage.GetClient(ctx, clientID)
+	return err == nil && !client.ClientIDMetadataDocument
 }

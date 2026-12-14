@@ -50,6 +50,9 @@ type Request struct {
 	SubjectTokenType   string
 	RequestedTokenType string
 
+	// JWT bearer grant (RFC 7523)
+	Assertion string
+
 	// refresh holds the refresh token the refresh grant looks up while resolving
 	// the connector, so it is fetched and decoded once and reused in Authorize.
 	refresh   *storage.RefreshToken
@@ -77,6 +80,7 @@ func parseRequest(r *http.Request) (*Request, *oauth2.Error) {
 		SubjectToken:       r.PostFormValue("subject_token"),
 		SubjectTokenType:   r.PostFormValue("subject_token_type"),
 		RequestedTokenType: r.PostFormValue("requested_token_type"),
+		Assertion:          r.PostFormValue("assertion"),
 	}
 
 	if id, secret, ok := r.BasicAuth(); ok {
@@ -161,6 +165,11 @@ type Handler struct {
 	Sessions            *session.Manager
 	SessionsEnabled     bool
 	SupportedGrantTypes []string
+	// IDJAGBearer enables the JWT bearer grant for ID-JAGs from trusted IdPs.
+	IDJAGBearer        *IDJAGBearerConfig
+	IDJAGBearerMetrics *IDJAGBearerMetrics
+	// IssuerURL is dex's issuer identifier, the audience an ID-JAG must carry.
+	IssuerURL string
 
 	grants map[string]Grant
 }
@@ -186,6 +195,9 @@ func (h *Handler) Mount(m router.Mux) {
 		&refresh{storage: h.Storage, issuer: h.Issuer, policy: h.RefreshPolicy, sessions: h.Sessions, sessionsEnabled: h.SessionsEnabled, now: h.Now, logger: h.Logger},
 		&deviceCode{storage: h.Storage, now: h.Now, logger: h.Logger},
 	)
+	if g := newJWTBearer(h.IDJAGBearer, h.Issuer, h.IssuerURL, h.IDJAGBearerMetrics, h.Now, h.Logger); g != nil {
+		h.register(h.SupportedGrantTypes, g)
+	}
 	m.HandleCORS("/token", h.handleToken)
 }
 
@@ -232,6 +244,15 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, grantType str
 	if grant.RequiresClientAuth() {
 		client, ok = h.authenticateClient(ctx, w, req)
 		if !ok {
+			return true
+		}
+		// A metadata-document client asserted its own identity and proved
+		// nothing but control of a redirect URI, so it may only use the grants
+		// that run through that redirect: the code it received, and the
+		// refresh token issued for it.
+		if client.ClientIDMetadataDocument && grantType != oauth2.GrantTypeAuthorizationCode && grantType != oauth2.GrantTypeRefreshToken {
+			h.Logger.WarnContext(ctx, "grant not allowed for client metadata document client", "client_id", client.ID, "grant_type", grantType)
+			h.writeError(ctx, w, &oauth2.Error{Type: oauth2.UnauthorizedClient, Description: "This client may only use the authorization_code and refresh_token grants.", Status: http.StatusBadRequest})
 			return true
 		}
 	}
@@ -351,6 +372,15 @@ func (h *Handler) authenticateClient(ctx context.Context, w http.ResponseWriter,
 		} else {
 			h.writeError(ctx, w, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized})
 		}
+		return storage.Client{}, false
+	}
+
+	// A metadata-document client authenticates with "none", so a request that
+	// carries credentials for it is refused rather than having them ignored
+	// (draft-ietf-oauth-client-id-metadata-document §5).
+	if client.ClientIDMetadataDocument && req.ClientSecret != "" {
+		h.Logger.InfoContext(ctx, "client credentials sent for a metadata-document client", "client_id", client.ID)
+		h.writeError(ctx, w, &oauth2.Error{Type: oauth2.InvalidClient, Description: "This client authenticates with none: send no client credentials.", Status: http.StatusUnauthorized})
 		return storage.Client{}, false
 	}
 

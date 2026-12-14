@@ -97,9 +97,13 @@ type FederatedIDClaims struct {
 	UserID      string `json:"user_id,omitempty"`
 }
 
-// GetClientID resolves the requesting client from an audience and azp: the single
-// audience entry, or the azp when the audience holds several clients.
+// GetClientID resolves the requesting client from an audience and azp: the azp
+// when it is set (several audiences, or an access token bound to resources), else
+// the single audience entry.
 func GetClientID(aud Audience, azp string) (string, error) {
+	if azp != "" {
+		return azp, nil
+	}
 	switch len(aud) {
 	case 0:
 		return "", fmt.Errorf("no audience is set, could not find ClientID")
