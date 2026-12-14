@@ -112,7 +112,11 @@ func (i *Issuer) SignIDToken(ctx context.Context, auth Authorization, accessToke
 // client the authorized party.
 func (i *Issuer) signToken(ctx context.Context, auth Authorization, accessToken, code, typ string, resources []string) (string, time.Time, error) {
 	issuedAt := i.now()
-	expiry := issuedAt.Add(i.idTokensValidFor)
+	validFor := i.idTokensValidFor
+	if auth.ValidFor > 0 && auth.ValidFor < validFor {
+		validFor = auth.ValidFor
+	}
+	expiry := issuedAt.Add(validFor)
 
 	subjectString, err := GenSubject(auth.Claims.UserID, auth.ConnectorID)
 	if err != nil {

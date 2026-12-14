@@ -21,6 +21,7 @@ import (
 	"github.com/dexidp/dex/server/oauth2"
 	"github.com/dexidp/dex/server/tokens"
 	"github.com/dexidp/dex/storage"
+	"github.com/dexidp/dex/storage/memory"
 )
 
 const idJAGBearerResource = "https://mcp.example/mcp"
@@ -137,6 +138,7 @@ func TestJWTBearerIDJAG(t *testing.T) {
 		code, body := st.post(t, "harness", "harness-secret", assertion, nil)
 		require.Equal(t, http.StatusOK, code, body)
 		require.Equal(t, "bearer", body["token_type"])
+		require.InDelta(t, time.Hour.Seconds(), body["expires_in"], 5, "an hour, not the 24h ID token lifetime")
 		require.Equal(t, "openid email", body["scope"], "the granted scope is returned")
 		require.Nil(t, body["refresh_token"], "no refresh token (draft §4.4.4)")
 		require.Nil(t, body["id_token"])
@@ -334,6 +336,21 @@ func TestJWTBearerIDJAGDiscovery(t *testing.T) {
 	st.idpServer.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
 	require.NotContains(t, rr.Body.String(), "authorization_grant_profiles_supported")
 	require.NotContains(t, rr.Body.String(), oauth2.GrantTypeJWTBearer)
+}
+
+func TestJWTBearerIDJAGNeedsTheGrantType(t *testing.T) {
+	c := Config{
+		Issuer:            "https://dex.example",
+		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode},
+		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+			{Issuer: "https://idp.example", ConnectorID: "okta"},
+		}},
+		Web:     WebConfig{Dir: "../web"},
+		Storage: memory.New(newLogger(t)),
+		Logger:  newLogger(t),
+	}
+	_, err := normalizeConfig(&c)
+	require.ErrorContains(t, err, oauth2.GrantTypeJWTBearer)
 }
 
 func TestValidateIDJAGBearerConfig(t *testing.T) {

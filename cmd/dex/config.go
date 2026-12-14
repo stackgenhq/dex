@@ -303,6 +303,9 @@ type OAuth2 struct {
 	// accepts through the JWT bearer grant (urn:ietf:params:oauth:grant-type:jwt-bearer),
 	// acting as a Resource Authorization Server. Empty disables the grant.
 	IDJAGTrustedIssuers []IDJAGTrustedIssuer `json:"idJAGTrustedIssuers"`
+	// IDJAGAccessTokens is the lifetime of access tokens issued for ID-JAGs, as
+	// a Go duration. Defaults to "1h", capped by expiry.idTokens.
+	IDJAGAccessTokens string `json:"idJAGAccessTokens"`
 }
 
 // IDJAGTrustedIssuer is an identity provider whose ID-JAGs dex accepts.

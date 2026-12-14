@@ -32,6 +32,10 @@ type Authorization struct {
 	// 8707): its aud is the resources and its azp the client. The ID token keeps
 	// the client as its audience, as OpenID Connect requires.
 	Resources []string
+
+	// ValidFor, when set and shorter than the issuer's ID token lifetime,
+	// shortens the tokens minted for this authorization.
+	ValidFor time.Duration
 }
 
 // TokenSet is what the /token endpoint returns for an Authorization.

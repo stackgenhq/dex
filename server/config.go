@@ -215,6 +215,9 @@ func normalizeConfig(c *Config) (resolvedConfig, error) {
 	if err := grants.ValidateIDJAGBearerConfig(c.IDJAGBearer); err != nil {
 		return resolvedConfig{}, fmt.Errorf("server: %w", err)
 	}
+	if c.IDJAGBearer != nil && !slices.Contains(grantTypes, oauth2.GrantTypeJWTBearer) {
+		return resolvedConfig{}, errors.New("server: ID-JAG trusted issuers require the " + oauth2.GrantTypeJWTBearer + " grant in the allowed grant types")
+	}
 
 	static, theme, robots, tmpls, err := templates.LoadWebConfig(webConfig(c))
 	if err != nil {

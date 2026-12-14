@@ -60,6 +60,11 @@ type IDJAGBearerConfig struct {
 	// ClockSkew tolerates small differences between the IdP's clock and dex's.
 	// Defaults to 30 seconds.
 	ClockSkew time.Duration
+	// AccessTokenValidFor is the lifetime of the access tokens the grant
+	// issues, capped by the ID token lifetime. Defaults to 1 hour: with no
+	// refresh token, the client returns to the IdP for a new ID-JAG, and the
+	// IdP's policy is applied again.
+	AccessTokenValidFor time.Duration
 }
 
 // ID-JAG bearer rejection reasons, used in logs and the rejection metric.
@@ -266,6 +271,9 @@ func newJWTBearer(config *IDJAGBearerConfig, issuer *tokens.Issuer, issuerURL st
 	if g.config.ClockSkew == 0 {
 		g.config.ClockSkew = 30 * time.Second
 	}
+	if g.config.AccessTokenValidFor == 0 {
+		g.config.AccessTokenValidFor = time.Hour
+	}
 	if g.now == nil {
 		g.now = time.Now
 	}
@@ -430,6 +438,7 @@ func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.
 		Scopes:      scopes,
 		ConnectorID: trusted.ConnectorID,
 		Resources:   claims.Resource,
+		ValidFor:    g.config.AccessTokenValidFor,
 	}
 	if claims.AuthTime != 0 {
 		auth.AuthTime = time.Unix(claims.AuthTime, 0)

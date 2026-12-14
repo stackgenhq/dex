@@ -120,6 +120,9 @@ oauth2:
       allowedResources: [https://mcp.acme.example/mcp]
       # Optional. Defaults to [RS256, ES256].
       signingAlgs: [RS256, ES256]
+  # Optional. Lifetime of the access tokens issued for ID-JAGs, capped by
+  # expiry.idTokens. Defaults to 1h.
+  idJAGAccessTokens: 1h
 
 staticClients:
   - id: wiki-agent
@@ -137,7 +140,7 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 &client_id=wiki-agent&client_secret=…
 
 200 OK
-{"access_token":"…","token_type":"bearer","expires_in":86399,"scope":"openid email"}
+{"access_token":"…","token_type":"bearer","expires_in":3600,"scope":"openid email"}
 ```
 
 ### Implementation Details/Notes/Constraints
@@ -176,6 +179,13 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   entries, so existing tokens resolve as before. The response carries the
   granted `scope` (§4.4: MUST), no refresh token (§4.4.4: SHOULD NOT) and no ID
   token, since the user did not sign in at Dex.
+- Lifetime: access tokens live `idJAGAccessTokens` (default 1h, capped by
+  `expiry.idTokens`), through a new `tokens.Authorization.ValidFor`. Without a
+  refresh token, the client then returns to the IdP, which applies its policy
+  again. Dex's 24h ID token default would defeat that.
+- Startup fails when trusted issuers are configured but `oauth2.grantTypes`
+  leaves out the JWT bearer grant, as it does for ID-JAG issuance without
+  token exchange.
 - Scopes: only scopes Dex can grant (`openid`, `email`, `profile`, `groups`,
   `federated:id`) go into the token. An API's own scopes in the ID-JAG mean
   something only at that API.

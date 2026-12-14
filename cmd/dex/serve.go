@@ -438,6 +438,13 @@ func runServe(options serveOptions) error {
 	}
 	if len(c.OAuth2.IDJAGTrustedIssuers) > 0 {
 		serverConfig.IDJAGBearer = &grants.IDJAGBearerConfig{}
+		if c.OAuth2.IDJAGAccessTokens != "" {
+			validFor, err := time.ParseDuration(c.OAuth2.IDJAGAccessTokens)
+			if err != nil {
+				return fmt.Errorf("invalid config value %q for oauth2.idJAGAccessTokens: %v", c.OAuth2.IDJAGAccessTokens, err)
+			}
+			serverConfig.IDJAGBearer.AccessTokenValidFor = validFor
+		}
 		for _, t := range c.OAuth2.IDJAGTrustedIssuers {
 			serverConfig.IDJAGBearer.TrustedIssuers = append(serverConfig.IDJAGBearer.TrustedIssuers, grants.IDJAGTrustedIssuer(t))
 			logger.Info("config ID-JAG trusted issuer", "issuer", t.Issuer, "connector_id", t.ConnectorID)
