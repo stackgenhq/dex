@@ -333,6 +333,24 @@ func TestIsPublicIP(t *testing.T) {
 		"fd00::1":         false,
 		"fe80::1":         false,
 		"64:ff9b::a00:1":  false,
+		// Ranges net.IP's own helpers call global unicast.
+		"0.1.2.3":                false, // "this network": reaches the host on Linux
+		"192.0.2.10":             false, // documentation
+		"198.51.100.1":           false,
+		"203.0.113.7":            false,
+		"240.0.0.1":              false, // reserved
+		"255.255.255.255":        false,
+		"224.0.0.1":              false, // multicast
+		"192.88.99.1":            false, // 6to4 relay
+		"::ffff:10.0.0.1":        false, // IPv4-mapped private
+		"::ffff:8.8.8.8":         true,  // IPv4-mapped public
+		"::10.0.0.1":             false, // IPv4-compatible private
+		"::ffff:169.254.169.254": false,
+		"2002:a00:1::1":          false, // 6to4 embedding 10.0.0.1
+		"2001:0:a00:1::1":        false, // Teredo
+		"2001:db8::1":            false, // documentation
+		"ff02::1":                false, // multicast
+		"fec0::1":                false, // site local
 	} {
 		require.Equal(t, want, isPublicIP(mustParseIP(t, ip)), ip)
 	}
@@ -367,9 +385,9 @@ func TestResolveCaching(t *testing.T) {
 			require.ErrorIs(t, err, ErrHTTPStatus)
 		}
 		require.EqualValues(t, 1, ds.hits.Load())
-		require.Equal(t, 2.0, outcomeCount(r, OutcomeNegativeCacheHit))
+		require.Equal(t, 2.0, outcomeCount(r, OutcomeRateLimited))
 
-		clk.Advance(DefaultNegativeCacheTTL)
+		clk.Advance(DefaultFailureRetryInterval)
 		ds.serveDoc("/missing.json", goodDoc, nil)
 		_, err := r.Resolve(t.Context(), id)
 		require.NoError(t, err)
@@ -476,6 +494,9 @@ func TestIsClientIDURL(t *testing.T) {
 		"https://user:pass@app.example.com/client":           false,
 		"https://app.example.com/a/../client":                false,
 		"https://app.example.com/./client":                   false,
+		"https://app.example.com/a/%2e%2e/client":            false,
+		"https://app.example.com/%2E/client":                 false,
+		"https://app.example.com/a/.%2e/client":              false,
 		"example-app":                                        false,
 		"":                                                   false,
 	} {
@@ -486,9 +507,9 @@ func TestIsClientIDURL(t *testing.T) {
 func TestDocumentClient(t *testing.T) {
 	d := goodDoc
 	d.ClientID = "https://app.example.com/client.json"
-	d.LogoURI = "http://insecure.example.com/logo.png"
+	d.LogoURI = "https://cdn.example.com/logo.png"
 	c := d.Client()
-	require.Empty(t, c.LogoURL, "a non-https logo is dropped")
+	require.Empty(t, c.LogoURL, "dex does not prefetch logos, so it shows none (§10.9)")
 
 	d.ClientName = ""
 	require.Equal(t, d.ClientID, d.Client().Name, "the URL names a client that gives no name")
@@ -531,4 +552,104 @@ func mustParseIP(t *testing.T, s string) net.IP {
 	ip := net.ParseIP(s)
 	require.NotNil(t, ip, s)
 	return ip
+}
+
+func TestDocumentValidate(t *testing.T) {
+	const id = "https://app.example.com/client.json"
+	base := goodDoc
+	base.ClientID = id
+
+	tests := []struct {
+		name   string
+		mutate func(*Document)
+		ok     bool
+	}{
+		{"valid", func(*Document) {}, true},
+		{"none in the plural list", func(d *Document) { d.TokenEndpointAuthMethods = []string{"private_key_jwt", "none"} }, true},
+		{"only methods dex lacks (§5: invalid_client)", func(d *Document) { d.TokenEndpointAuthMethods = []string{"private_key_jwt"} }, false},
+		{"shared secret in the plural list (§4.1)", func(d *Document) { d.TokenEndpointAuthMethods = []string{"none", "client_secret_basic"} }, false},
+		{"shared secret singular (§4.1)", func(d *Document) { d.TokenEndpointAuthMethod = "client_secret_post" }, false},
+		{"singular not in plural (§5)", func(d *Document) {
+			d.TokenEndpointAuthMethod = "none"
+			d.TokenEndpointAuthMethods = []string{"private_key_jwt"}
+		}, false},
+		{"jwks and jwks_uri together (§4.1)", func(d *Document) {
+			d.JWKS = &jwkSet{Keys: []map[string]any{{"kty": "EC"}}}
+			d.JWKSURI = "https://app.example.com/jwks.json"
+		}, false},
+		{"private key in jwks (§4.1)", func(d *Document) {
+			d.JWKS = &jwkSet{Keys: []map[string]any{{"kty": "EC", "crv": "P-256", "x": "a", "y": "b", "d": "secret"}}}
+		}, false},
+		{"public key in jwks", func(d *Document) {
+			d.JWKS = &jwkSet{Keys: []map[string]any{{"kty": "EC", "crv": "P-256", "x": "a", "y": "b"}}}
+		}, true},
+		{"extra grant types are ignored (§6 intersection)", func(d *Document) {
+			d.GrantTypes = []string{"authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:device_code"}
+		}, true},
+		{"no grant dex serves (§6 empty intersection)", func(d *Document) { d.GrantTypes = []string{"client_credentials"} }, false},
+		{"extra response types are ignored", func(d *Document) { d.ResponseTypes = []string{"code", "token"} }, true},
+		{"no response type dex serves", func(d *Document) { d.ResponseTypes = []string{"token"} }, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := base
+			tc.mutate(&d)
+			err := d.Validate(id)
+			if tc.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidDocument)
+		})
+	}
+}
+
+func TestResolveRefusesOwnOrigin(t *testing.T) {
+	ds := newDocServer(t)
+	id := ds.serveDoc("/client.json", goodDoc, nil)
+	r, _, _ := newTestResolver(t, ds, func(c *Config) { c.IssuerURL = ds.URL + "/dex" })
+	_, err := r.Resolve(t.Context(), id)
+	require.ErrorIs(t, err, ErrHostNotAllowed)
+	require.Zero(t, ds.hits.Load(), "dex never fetches from its own origin")
+}
+
+func TestResolveServesCachedCopyOnTransientFailure(t *testing.T) {
+	ds := newDocServer(t)
+	id := ds.serveDoc("/client.json", goodDoc, map[string]string{"Cache-Control": "max-age=60"})
+	r, clk, _ := newTestResolver(t, ds, nil)
+	_, err := r.Resolve(t.Context(), id)
+	require.NoError(t, err)
+
+	// The host now fails with a 503: a transient failure keeps the client (§6.1).
+	ds.handle("/client.json", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	clk.Advance(2 * time.Minute)
+	c, err := r.Resolve(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, id, c.ID)
+	require.Equal(t, 1.0, outcomeCount(r, OutcomeStaleServed))
+
+	// A terminal failure drops it: the document is gone.
+	ds.handle("/client.json", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	clk.Advance(DefaultFailureRetryInterval)
+	_, err = r.Resolve(t.Context(), id)
+	require.ErrorIs(t, err, ErrHTTPStatus)
+
+	// And the copy fetched earlier is not served again.
+	ds.handle("/client.json", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	clk.Advance(DefaultFailureRetryInterval)
+	_, err = r.Resolve(t.Context(), id)
+	require.ErrorIs(t, err, ErrHTTPStatus)
+}
+
+func TestResolveStaleCopyHasALimit(t *testing.T) {
+	ds := newDocServer(t)
+	id := ds.serveDoc("/client.json", goodDoc, map[string]string{"Cache-Control": "max-age=60"})
+	r, clk, _ := newTestResolver(t, ds, nil)
+	_, err := r.Resolve(t.Context(), id)
+	require.NoError(t, err)
+
+	ds.handle("/client.json", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	clk.Advance(time.Minute + DefaultMaxCacheTTL + time.Second)
+	_, err = r.Resolve(t.Context(), id)
+	require.ErrorIs(t, err, ErrHTTPStatus, "past max-age plus maxCacheTTL the copy is not served")
 }

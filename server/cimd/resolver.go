@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -33,8 +34,11 @@ const (
 	DefaultCacheTTL         = 5 * time.Minute
 	DefaultMinCacheTTL      = time.Minute
 	DefaultMaxCacheTTL      = 24 * time.Hour
-	DefaultNegativeCacheTTL = 30 * time.Second
-	DefaultMaxCacheEntries  = 1024
+	// DefaultFailureRetryInterval rate-limits refetching a document whose last
+	// fetch failed (§6.2 allows rate limiting; failures are never cached as
+	// results).
+	DefaultFailureRetryInterval = 10 * time.Second
+	DefaultMaxCacheEntries      = 1024
 )
 
 // Errors a resolution can end in. Each maps to one Outcome label.
@@ -47,6 +51,11 @@ var (
 	ErrInvalidContentType = errors.New("client metadata document is not JSON")
 	ErrInvalidDocument    = errors.New("client metadata document is invalid")
 	ErrClientIDMismatch   = errors.New("client metadata document client_id mismatch")
+
+	// errTransient marks a failure the draft calls transient (§6.1): the
+	// network, a timeout, a 5xx or a 429. A transient failure keeps serving a
+	// document fetched earlier instead of dropping the client.
+	errTransient = errors.New("transient")
 )
 
 // Outcome is the label a resolution is counted under.
@@ -56,7 +65,8 @@ type Outcome string
 const (
 	OutcomeCacheHit           Outcome = "cache_hit"
 	OutcomeFetched            Outcome = "fetched"
-	OutcomeNegativeCacheHit   Outcome = "negative_cache_hit"
+	OutcomeRateLimited        Outcome = "rate_limited"
+	OutcomeStaleServed        Outcome = "stale_served"
 	OutcomeHostNotAllowed     Outcome = "host_not_allowed"
 	OutcomeBlockedAddress     Outcome = "blocked_address"
 	OutcomeUnreachable        Outcome = "unreachable"
@@ -112,9 +122,15 @@ type Config struct {
 	// MinCacheTTL and MaxCacheTTL clamp the max-age a document asks for.
 	MinCacheTTL time.Duration
 	MaxCacheTTL time.Duration
-	// NegativeCacheTTL is how long a failed resolution is remembered, so a
-	// client retrying a broken sign-in does not refetch on every request.
-	NegativeCacheTTL time.Duration
+	// FailureRetryInterval is how soon a document whose fetch failed may be
+	// fetched again. Requests in between are refused without a fetch, so a
+	// client retrying a broken sign-in cannot make dex hammer its host.
+	// Defaults to DefaultFailureRetryInterval.
+	FailureRetryInterval time.Duration
+	// IssuerURL is dex's own issuer. A client_id on the same origin is refused
+	// (§10.1): dex must not fetch from itself or be confused with its own
+	// endpoints.
+	IssuerURL string
 	// MaxCacheEntries bounds the cache. Defaults to DefaultMaxCacheEntries.
 	MaxCacheEntries int
 
@@ -148,8 +164,8 @@ func (c Config) withDefaults() Config {
 	if c.MaxCacheTTL < c.MinCacheTTL {
 		c.MaxCacheTTL = c.MinCacheTTL
 	}
-	if c.NegativeCacheTTL <= 0 {
-		c.NegativeCacheTTL = DefaultNegativeCacheTTL
+	if c.FailureRetryInterval <= 0 {
+		c.FailureRetryInterval = DefaultFailureRetryInterval
 	}
 	if c.MaxCacheEntries <= 0 {
 		c.MaxCacheEntries = DefaultMaxCacheEntries
@@ -178,6 +194,18 @@ func (c Config) hostAllowed(host string) bool {
 	return false
 }
 
+// sameOriginAsIssuer reports whether u is on dex's own scheme, host and port.
+func (c Config) sameOriginAsIssuer(u *url.URL) bool {
+	if c.IssuerURL == "" {
+		return false
+	}
+	iss, err := url.Parse(c.IssuerURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(iss.Scheme, u.Scheme) && strings.EqualFold(iss.Host, u.Host)
+}
+
 // cacheTTL picks how long to keep a document from its Cache-Control header.
 func (c Config) cacheTTL(header http.Header) time.Duration {
 	ttl := c.CacheTTL
@@ -195,10 +223,22 @@ func (c Config) cacheTTL(header http.Header) time.Duration {
 	return min(max(ttl, c.MinCacheTTL), c.MaxCacheTTL)
 }
 
+// cacheEntry is a validated document, or the time a failed fetch may be
+// retried. A document stays usable until expires, and past that, until
+// staleUntil, only while refetching it fails transiently (§6.1).
 type cacheEntry struct {
-	client  storage.Client
-	err     error
-	expires time.Time
+	client     storage.Client
+	err        error
+	expires    time.Time
+	staleUntil time.Time
+}
+
+// usableUntil is when the entry can be dropped.
+func (e cacheEntry) usableUntil() time.Time {
+	if e.staleUntil.After(e.expires) {
+		return e.staleUntil
+	}
+	return e.expires
 }
 
 // Resolver fetches, validates and caches Client ID Metadata Documents.
@@ -264,14 +304,18 @@ func NewResolver(cfg Config, logger *slog.Logger, registry prometheus.Registerer
 
 // Resolve returns the client a metadata-document client_id describes.
 func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client, error) {
-	if entry, ok := r.cached(clientID); ok {
+	entry, ok := r.cached(clientID)
+	if ok && r.now().Before(entry.expires) {
 		if entry.err != nil {
-			r.results.WithLabelValues(string(OutcomeNegativeCacheHit)).Inc()
+			r.results.WithLabelValues(string(OutcomeRateLimited)).Inc()
 			return storage.Client{}, entry.err
 		}
 		r.results.WithLabelValues(string(OutcomeCacheHit)).Inc()
 		return entry.client, nil
 	}
+	// stale is the document fetched earlier, still usable if refetching
+	// fails transiently.
+	stale, haveStale := entry, ok && entry.err == nil && r.now().Before(entry.staleUntil)
 
 	v, err, _ := r.group.Do(clientID, func() (any, error) {
 		// Detach from the caller: a canceled sign-in must not poison the
@@ -285,11 +329,23 @@ func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client
 		r.results.WithLabelValues(string(outcomeOf(err))).Inc()
 
 		if err != nil {
+			if haveStale && errors.Is(err, errTransient) {
+				// §6.1: a transient failure does not invalidate a document
+				// fetched before. Retry after the rate-limit interval.
+				r.logger.WarnContext(ctx, "client metadata document refetch failed, serving the cached copy", "client_id", clientID, "outcome", string(outcomeOf(err)), "err", err)
+				r.results.WithLabelValues(string(OutcomeStaleServed)).Inc()
+				stale.expires = r.now().Add(r.cfg.FailureRetryInterval)
+				r.store(clientID, stale)
+				return stale.client, nil
+			}
 			r.logger.WarnContext(ctx, "client metadata document refused", "client_id", clientID, "outcome", string(outcomeOf(err)), "err", err)
-			r.store(clientID, cacheEntry{err: err, expires: r.now().Add(r.cfg.NegativeCacheTTL)})
+			// Not a cached result (§6.2 forbids caching errors): a rate limit
+			// on refetching, so the next fetch happens after the interval.
+			r.store(clientID, cacheEntry{err: err, expires: r.now().Add(r.cfg.FailureRetryInterval)})
 			return storage.Client{}, err
 		}
-		r.store(clientID, cacheEntry{client: client, expires: r.now().Add(ttl)})
+		now := r.now()
+		r.store(clientID, cacheEntry{client: client, expires: now.Add(ttl), staleUntil: now.Add(ttl + r.cfg.MaxCacheTTL)})
 		return client, nil
 	})
 	if err != nil {
@@ -305,7 +361,7 @@ func (r *Resolver) cached(clientID string) (cacheEntry, bool) {
 	if !ok {
 		return cacheEntry{}, false
 	}
-	if !r.now().Before(entry.expires) {
+	if !r.now().Before(entry.usableUntil()) {
 		delete(r.cache, clientID)
 		return cacheEntry{}, false
 	}
@@ -318,7 +374,7 @@ func (r *Resolver) store(clientID string, entry cacheEntry) {
 	if _, exists := r.cache[clientID]; !exists && len(r.cache) >= r.cfg.MaxCacheEntries {
 		now := r.now()
 		for id, e := range r.cache {
-			if !now.Before(e.expires) {
+			if !now.Before(e.usableUntil()) {
 				delete(r.cache, id)
 			}
 		}
@@ -342,6 +398,9 @@ func (r *Resolver) fetch(ctx context.Context, clientID string) (storage.Client, 
 	if !r.cfg.hostAllowed(u.Hostname()) {
 		return storage.Client{}, 0, fmt.Errorf("%w: %s", ErrHostNotAllowed, u.Hostname())
 	}
+	if r.cfg.sameOriginAsIssuer(u) {
+		return storage.Client{}, 0, fmt.Errorf("%w: %s is dex's own origin", ErrHostNotAllowed, u.Host)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
 	if err != nil {
@@ -354,11 +413,14 @@ func (r *Resolver) fetch(ctx context.Context, clientID string) (storage.Client, 
 		if errors.Is(err, ErrBlockedAddress) {
 			return storage.Client{}, 0, ErrBlockedAddress
 		}
-		return storage.Client{}, 0, fmt.Errorf("%w: %v", ErrUnreachable, err)
+		return storage.Client{}, 0, fmt.Errorf("%w: %w: %v", ErrUnreachable, errTransient, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return storage.Client{}, 0, fmt.Errorf("%w: %w: status %d", ErrHTTPStatus, errTransient, resp.StatusCode)
+		}
 		return storage.Client{}, 0, fmt.Errorf("%w: status %d", ErrHTTPStatus, resp.StatusCode)
 	}
 	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err != nil || !isJSONMediaType(mt) {
@@ -369,7 +431,7 @@ func (r *Resolver) fetch(ctx context.Context, clientID string) (storage.Client, 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, r.cfg.MaxDocumentBytes+1))
 	if err != nil {
-		return storage.Client{}, 0, fmt.Errorf("%w: reading body: %v", ErrUnreachable, err)
+		return storage.Client{}, 0, fmt.Errorf("%w: %w: reading body: %v", ErrUnreachable, errTransient, err)
 	}
 	if int64(len(body)) > r.cfg.MaxDocumentBytes {
 		return storage.Client{}, 0, fmt.Errorf("%w: more than %d bytes", ErrOversized, r.cfg.MaxDocumentBytes)
@@ -422,25 +484,70 @@ func guardedTransport(cfg Config) http.RoundTripper {
 	}
 }
 
-// non-public ranges that IsPrivate and friends do not cover.
-var extraBlockedPrefixes = []*net.IPNet{
-	mustCIDR("100.64.0.0/10"), // carrier-grade NAT
-	mustCIDR("192.0.0.0/24"),  // IETF protocol assignments
-	mustCIDR("198.18.0.0/15"), // benchmarking
-	mustCIDR("64:ff9b::/96"),  // NAT64, can reach IPv4 internals
-}
-
-func mustCIDR(s string) *net.IPNet {
-	_, n, err := net.ParseCIDR(s)
-	if err != nil {
-		panic(err)
+// specialUsePrefixes are the special-purpose ranges of the IANA IPv4 and IPv6
+// Special-Purpose Address Registries (RFC 6890 and its updates). The draft
+// forbids fetching a document from any of them (§10.7). An IPv4-mapped or
+// IPv4-compatible IPv6 address is checked as the IPv4 address it carries, and
+// the ranges that embed an IPv4 address (6to4, Teredo, NAT64) are refused
+// outright, since the embedded address can be internal.
+var specialUsePrefixes = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range []string{
+		// IPv4
+		"0.0.0.0/8",       // "this network"
+		"10.0.0.0/8",      // private
+		"100.64.0.0/10",   // shared address space (CGNAT)
+		"127.0.0.0/8",     // loopback
+		"169.254.0.0/16",  // link local (cloud metadata)
+		"172.16.0.0/12",   // private
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.0.2.0/24",    // documentation (TEST-NET-1)
+		"192.31.196.0/24", // AS112-v4
+		"192.52.193.0/24", // AMT
+		"192.88.99.0/24",  // 6to4 relay anycast
+		"192.168.0.0/16",  // private
+		"192.175.48.0/24", // direct delegation AS112
+		"198.18.0.0/15",   // benchmarking
+		"198.51.100.0/24", // documentation (TEST-NET-2)
+		"203.0.113.0/24",  // documentation (TEST-NET-3)
+		"224.0.0.0/4",     // multicast
+		"240.0.0.0/4",     // reserved, and the limited broadcast address
+		// IPv6
+		"::/128",         // unspecified
+		"::1/128",        // loopback
+		"::ffff:0:0/96",  // IPv4-mapped (checked as IPv4 first)
+		"64:ff9b::/96",   // NAT64 well-known prefix
+		"64:ff9b:1::/48", // local-use NAT64
+		"100::/64",       // discard only
+		"2001::/23",      // IETF protocol assignments, Teredo, benchmarking, ORCHID
+		"2001:db8::/32",  // documentation
+		"2002::/16",      // 6to4
+		"3fff::/20",      // documentation
+		"5f00::/16",      // segment routing SIDs
+		"fc00::/7",       // unique local
+		"fe80::/10",      // link local
+		"fec0::/10",      // deprecated site local
+		"ff00::/8",       // multicast
+	} {
+		out = append(out, netip.MustParsePrefix(p))
 	}
-	return n
-}
+	return out
+}()
 
+// isPublicIP reports whether ip is outside every special-use range.
 func isPublicIP(ip net.IP) bool {
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return false
 	}
-	return !slices.ContainsFunc(extraBlockedPrefixes, func(n *net.IPNet) bool { return n.Contains(ip) })
+	// An IPv4 address written as IPv6 (::ffff:a.b.c.d, or the deprecated
+	// ::a.b.c.d) is judged by the IPv4 address it reaches.
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	} else if addr.Is6() && addr.As16()[0] == 0 && netip.PrefixFrom(addr, 96).Masked().Addr() == netip.IPv6Unspecified() && addr != netip.IPv6Unspecified() && addr != netip.IPv6Loopback() {
+		b := addr.As16()
+		addr = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	}
+	addr = addr.WithZone("")
+	return !slices.ContainsFunc(specialUsePrefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
 }

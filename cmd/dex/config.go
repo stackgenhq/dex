@@ -292,6 +292,10 @@ type IDJAGTrustedIssuer struct {
 	AllowedResources []string `json:"allowedResources"`
 	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and ES256.
 	SigningAlgs []string `json:"signingAlgs"`
+	// Tenant pins a multi-tenant issuer to one tenant (the ID-JAG's tenant claim).
+	Tenant string `json:"tenant"`
+	// IncludeGroups copies the ID-JAG's groups claim into the tokens. Off by default.
+	IncludeGroups bool `json:"includeGroups"`
 }
 
 // ClientIDMetadataDocuments is the config for resolving Client ID Metadata

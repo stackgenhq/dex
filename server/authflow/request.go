@@ -45,6 +45,9 @@ type redirectedAuthErr struct {
 	RedirectURI string
 	Type        string
 	Description string
+	// Issuer is sent as the iss parameter (RFC 9207), so a client talking to
+	// several authorization servers can tell which one answered.
+	Issuer string
 }
 
 func (err *redirectedAuthErr) Error() string { return err.Description }
@@ -55,6 +58,9 @@ func (err *redirectedAuthErr) Handler() http.Handler {
 		v := url.Values{}
 		v.Add("state", err.State)
 		v.Add("error", err.Type)
+		if err.Issuer != "" {
+			v.Add("iss", err.Issuer)
+		}
 		if err.Description != "" {
 			v.Add("error_description", err.Description)
 		}
@@ -81,7 +87,7 @@ func (err *redirectedAuthErr) Handler() http.Handler {
 // redirectWithError redirects back to the client with an OAuth2 error response.
 // Used for prompt=none when login or consent is required.
 func (h *Handler) redirectWithError(w http.ResponseWriter, r *http.Request, authReq *storage.AuthRequest, errType, description string) {
-	err := &redirectedAuthErr{State: authReq.State, RedirectURI: authReq.RedirectURI, Type: errType, Description: description}
+	err := &redirectedAuthErr{State: authReq.State, RedirectURI: authReq.RedirectURI, Type: errType, Description: description, Issuer: h.IssuerURL.String()}
 	err.Handler().ServeHTTP(w, r)
 }
 
@@ -246,7 +252,7 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 
 	// From here on out, we want to redirect back to the client with an error.
 	newredirectedAuthErr := func(typ, format string, a ...interface{}) *redirectedAuthErr {
-		return &redirectedAuthErr{state, redirectURI, typ, fmt.Sprintf(format, a...)}
+		return &redirectedAuthErr{State: state, RedirectURI: redirectURI, Type: typ, Description: fmt.Sprintf(format, a...), Issuer: h.IssuerURL.String()}
 	}
 
 	if connectorID != "" {

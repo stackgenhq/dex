@@ -375,6 +375,15 @@ func (h *Handler) authenticateClient(ctx context.Context, w http.ResponseWriter,
 		return storage.Client{}, false
 	}
 
+	// A metadata-document client authenticates with "none", so a request that
+	// carries credentials for it is refused rather than having them ignored
+	// (draft-ietf-oauth-client-id-metadata-document §5).
+	if client.ClientIDMetadataDocument && req.ClientSecret != "" {
+		h.Logger.InfoContext(ctx, "client credentials sent for a metadata-document client", "client_id", client.ID)
+		h.writeError(ctx, w, &oauth2.Error{Type: oauth2.InvalidClient, Description: "This client authenticates with none: send no client credentials.", Status: http.StatusUnauthorized})
+		return storage.Client{}, false
+	}
+
 	// Public clients (e.g. MCP or CLI apps) authenticate via PKCE rather than
 	// a client secret. Skip secret validation for them; the authorization code
 	// is still bound to the request through the PKCE challenge.

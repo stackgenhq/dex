@@ -94,7 +94,9 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 
 	backing := c.Storage
 	if c.ClientIDMetadataDocuments.Enabled {
-		resolver, err := cimd.NewResolver(c.ClientIDMetadataDocuments, c.Logger, prometheusRegisterer(c.PrometheusRegistry), rc.now)
+		cimdConfig := c.ClientIDMetadataDocuments
+		cimdConfig.IssuerURL = c.Issuer
+		resolver, err := cimd.NewResolver(cimdConfig, c.Logger, prometheusRegisterer(c.PrometheusRegistry), rc.now)
 		if err != nil {
 			return nil, err
 		}

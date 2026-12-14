@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -76,10 +78,12 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 		ctx := t.Context()
 		called := false
 		var idVerifier *oidc.IDTokenVerifier
+		var issuer string
 		client, docURL, docs := serve(t, "", func(c *oauth2Client, r *http.Request) {
 			called = true
 			q := r.URL.Query()
 			require.Empty(t, q.Get("error"), q.Get("error_description"))
+			require.Equal(t, issuer, q.Get("iss"), "RFC 9207 iss in the authorization response (CIMD §7)")
 			token, err := c.config.Exchange(ctx, q.Get("code"), xoauth2.SetAuthURLParam("code_verifier", verifier))
 			require.NoError(t, err)
 			require.NotEmpty(t, token.AccessToken)
@@ -91,6 +95,7 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 			require.Equal(t, []string{c.config.ClientID}, idToken.Audience, "the token is bound to the metadata-document client")
 		})
 		httpServer := startDex(t, docs)
+		issuer = httpServer.URL
 
 		p, err := oidc.NewProvider(ctx, httpServer.URL)
 		require.NoError(t, err)
@@ -102,10 +107,41 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 			RedirectURL: client.server.URL + "/callback",
 		}
 
+		// The test server skips the approval screen, but not for a client anyone
+		// could have published: the user approves it, seeing its host (§10.6).
 		resp, err := http.Get(client.server.URL + "/login")
+		require.NoError(t, err)
+		page, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.False(t, called, "no code before the user approves")
+		docHost := strings.TrimPrefix(docs.URL, "https://")
+		require.Contains(t, string(page), "Test MCP client ("+docHost+")")
+
+		approvalURL := resp.Request.URL
+		require.Contains(t, approvalURL.Path, "/approval")
+		resp, err = http.PostForm(approvalURL.String(), url.Values{"req": {approvalURL.Query().Get("req")}, "approval": {"approve"}})
 		require.NoError(t, err)
 		resp.Body.Close()
 		require.True(t, called, "the client's callback was reached")
+	})
+
+	t.Run("refuses client credentials from a metadata-document client", func(t *testing.T) {
+		_, docURL, docs := serve(t, "http://127.0.0.1/callback", func(*oauth2Client, *http.Request) {})
+		httpServer := startDex(t, docs)
+		resp, err := http.PostForm(httpServer.URL+"/token", url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {"whatever"},
+			"client_id":     {docURL},
+			"client_secret": {"not-a-real-secret"},
+			"redirect_uri":  {"http://127.0.0.1/callback"},
+		})
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		resp.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+		require.Equal(t, "invalid_client", body["error"], "CIMD §5: a client using none must not send credentials")
 	})
 
 	t.Run("refuses a redirect the document does not list", func(t *testing.T) {
@@ -208,6 +244,7 @@ func TestDiscoveryAdvertisesClientIDMetadataDocuments(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &doc), path)
 			require.Equal(t, enabled, doc.ClientIDMetadataDocumentSupported, path)
 			require.Equal(t, enabled, slices.Contains(doc.AuthMethods, "none"), path)
+			require.Equal(t, true, raw["authorization_response_iss_parameter_supported"], path+": RFC 9207")
 		}
 	}
 }

@@ -29,8 +29,11 @@ func IsClientIDURL(clientID string) bool {
 	if u.Path == "" || u.Path == "/" {
 		return false
 	}
+	// Dot segments, plain or percent-encoded: a server may resolve either,
+	// so the document fetched would not be the one the URL names.
 	for _, seg := range strings.Split(u.EscapedPath(), "/") {
-		if seg == "." || seg == ".." {
+		switch strings.ToLower(seg) {
+		case ".", "..", "%2e", "%2e%2e", ".%2e", "%2e.":
 			return false
 		}
 	}

@@ -54,6 +54,7 @@ func TestHandleDiscovery(t *testing.T) {
 		IDTokenAlgs: []string{
 			"RS256",
 		},
+		IssParameterSupported: true,
 		CodeChallengeAlgs: []string{
 			"S256",
 			"plain",
@@ -118,6 +119,7 @@ func TestHandleOAuth2AuthorizationServerMetadata(t *testing.T) {
 		ResponseTypes: []string{
 			"code",
 		},
+		IssParameterSupported: true,
 		CodeChallengeAlgs: []string{
 			"S256",
 			"plain",
