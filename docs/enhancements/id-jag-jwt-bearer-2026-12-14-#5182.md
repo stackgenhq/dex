@@ -114,6 +114,13 @@ oauth2:
       connectorID: okta
       # Optional. Defaults to jwks_uri from the issuer's discovery document.
       jwksURI: https://acme.okta.com/oauth2/default/v1/keys
+      # Optional, instead of jwksURI: pin the IdP's public keys, so dex never
+      # fetches them. For an IdP that publishes none, such as a test issuer.
+      # Rotating a key is then a config change. Public keys only: a private
+      # key is refused. Quote an EC key's "x" and "y" in YAML.
+      # jwks:
+      #   keys:
+      #     - {kty: EC, crv: P-256, kid: test, alg: ES256, use: sig, "x": "…", "y": "…"}
       # Optional. Limits which clients may present this IdP's ID-JAGs.
       allowedClientIDs: [wiki-agent]
       # Required, at least one. Resources (RFC 8707) an ID-JAG from this IdP

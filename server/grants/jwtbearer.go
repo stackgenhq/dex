@@ -32,6 +32,10 @@ type IDJAGTrustedIssuer struct {
 	// JWKSURI is where the IdP's signing keys are published. Empty means read
 	// jwks_uri from the issuer's OpenID Connect discovery document.
 	JWKSURI string
+	// JWKS pins the issuer's public signing keys, so dex never fetches them.
+	// Set it or JWKSURI, not both. Rotating a pinned key is a config change;
+	// use it for an issuer that publishes no keys, such as a test issuer.
+	JWKS *jose.JSONWebKeySet
 	// ConnectorID is the connector the IdP's users sign in through. The ID-JAG's
 	// sub becomes that connector's user ID, so the tokens dex issues name the
 	// same user an interactive login through the connector would, and the
@@ -290,7 +294,7 @@ func newJWTBearer(config *IDJAGBearerConfig, issuer *tokens.Issuer, issuerURL st
 		g.now = time.Now
 	}
 	for _, t := range config.TrustedIssuers {
-		g.trusted[t.Issuer] = &trustedIDJAGIssuer{IDJAGTrustedIssuer: t, keys: newIssuerKeys(t.Issuer, t.JWKSURI, g.config.FetchTimeout)}
+		g.trusted[t.Issuer] = &trustedIDJAGIssuer{IDJAGTrustedIssuer: t, keys: newIssuerKeys(t.Issuer, t.JWKSURI, t.pinnedKeys(), g.config.FetchTimeout)}
 	}
 	// Fetch every issuer's keys once now, so a misconfigured or unreachable
 	// IdP shows up in the logs at startup rather than on the first request.
@@ -582,6 +586,14 @@ func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
 			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q is listed twice", t.Issuer)
 		}
 		seen[normalized] = true
+		if t.JWKS != nil {
+			if t.JWKSURI != "" {
+				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: set jwks or jwksURI, not both", t.Issuer)
+			}
+			if err := validatePinnedKeys(t.JWKS); err != nil {
+				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: jwks: %w", t.Issuer, err)
+			}
+		}
 		if t.JWKSURI != "" {
 			if ju, err := url.Parse(t.JWKSURI); err != nil || !secureFetchURL(ju) {
 				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: jwksURI %q must be an https URL", t.Issuer, t.JWKSURI)
@@ -613,4 +625,37 @@ func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
 
 func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// pinnedKeys are the issuer's configured public signing keys, or nil when its
+// keys are fetched.
+func (t IDJAGTrustedIssuer) pinnedKeys() []jose.JSONWebKey {
+	if t.JWKS == nil {
+		return nil
+	}
+	keys := make([]jose.JSONWebKey, 0, len(t.JWKS.Keys))
+	for _, key := range t.JWKS.Keys {
+		keys = append(keys, key.Public())
+	}
+	return keys
+}
+
+// validatePinnedKeys accepts a key set of public signing keys only. A private
+// key in the config is refused rather than silently stripped: whoever put it
+// there has exposed it, and should know.
+func validatePinnedKeys(set *jose.JSONWebKeySet) error {
+	if len(set.Keys) == 0 {
+		return errors.New("the key set has no keys")
+	}
+	for i, key := range set.Keys {
+		switch {
+		case !key.Valid():
+			return fmt.Errorf("key %d is not a valid JSON Web Key", i)
+		case !key.IsPublic():
+			return fmt.Errorf("key %d (kid %q) is a private key; pin only the public key", i, key.KeyID)
+		case key.Use != "" && key.Use != "sig":
+			return fmt.Errorf("key %d (kid %q) is for %q, not signing", i, key.KeyID, key.Use)
+		}
+	}
+	return nil
 }
