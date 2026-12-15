@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -42,6 +43,25 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.Logger.ErrorContext(ctx, "failed to verify ID token", "err", err)
 		h.writeError(w, oauth2.AccessDenied, "Invalid bearer token.", http.StatusForbidden)
+		return
+	}
+
+	// A token bound to a resource (RFC 8707: aud names the resources and azp
+	// the client, which is not among them) is for that resource only, not for
+	// this endpoint. Answering it would let a relying party that resolves
+	// tokens here take a token issued for one resource as a sign-in to itself.
+	var binding struct {
+		AuthorizedParty string `json:"azp"`
+	}
+	if err := idToken.Claims(&binding); err != nil {
+		h.Logger.ErrorContext(ctx, "failed to decode ID token claims", "err", err)
+		h.writeError(w, oauth2.ServerError, "", http.StatusInternalServerError)
+		return
+	}
+	if binding.AuthorizedParty != "" && !slices.Contains(idToken.Audience, binding.AuthorizedParty) {
+		h.Logger.InfoContext(ctx, "refused a resource-bound access token at userinfo", "client_id", binding.AuthorizedParty, "aud", idToken.Audience)
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		h.writeError(w, oauth2.AccessDenied, "The token is bound to another resource.", http.StatusUnauthorized)
 		return
 	}
 

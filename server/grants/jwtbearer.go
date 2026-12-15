@@ -41,8 +41,9 @@ type IDJAGTrustedIssuer struct {
 	// issuer's ID-JAGs. A client outside the list gets access_denied.
 	AllowedClientIDs []string
 	// AllowedResources lists the resources (RFC 8707) dex governs for this
-	// issuer. An ID-JAG naming any other resource is refused; one that names an
-	// allowed resource yields an access token whose aud is that resource.
+	// issuer, at least one. An ID-JAG must name a resource: one naming none,
+	// or any other, is refused, and one naming allowed resources yields an
+	// access token whose aud is those resources and azp the client.
 	AllowedResources []string
 	// SigningAlgs are the accepted signature algorithms. Defaults to RS256 and
 	// ES256, as the draft requires and recommends.
@@ -101,6 +102,7 @@ const (
 	idJAGBearerUnsupportedCnf     = "unsupported_cnf"
 	idJAGBearerWrongTenant        = "wrong_tenant"
 	idJAGBearerResourceNotAllowed = "resource_not_allowed"
+	idJAGBearerNoResource         = "no_resource"
 	idJAGBearerScopeNotGranted    = "scope_not_granted"
 )
 
@@ -447,6 +449,13 @@ func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.
 	if len(trusted.AllowedClientIDs) > 0 && !slices.Contains(trusted.AllowedClientIDs, client.ID) {
 		return nil, reject(idJAGBearerClientNotAllowed, &oauth2.Error{Type: oauth2.AccessDenied, Description: "This client may not use assertions from this issuer.", Status: http.StatusBadRequest})
 	}
+	// The access token is bound to the resources the assertion names (RFC
+	// 8707), never to the client alone: a token with the client as its
+	// audience would look like one the user got by signing in, and be taken
+	// for one by /userinfo and by any relying party of the client.
+	if len(claims.Resource) == 0 {
+		return nil, reject(idJAGBearerNoResource, invalidGrant("The assertion names no resource."))
+	}
 	for _, r := range claims.Resource {
 		if !slices.Contains(trusted.AllowedResources, r) {
 			return nil, reject(idJAGBearerResourceNotAllowed, invalidGrant("The assertion names a resource this server does not govern."), "resource", r)
@@ -589,6 +598,9 @@ func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
 			if !slices.Contains(allIDJAGAlgs, jose.SignatureAlgorithm(alg)) {
 				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: unsupported signing algorithm %q", t.Issuer, alg)
 			}
+		}
+		if len(t.AllowedResources) == 0 {
+			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q needs allowedResources: its access tokens are only ever for the resources listed", t.Issuer)
 		}
 		for _, r := range t.AllowedResources {
 			if !validResource(r) {

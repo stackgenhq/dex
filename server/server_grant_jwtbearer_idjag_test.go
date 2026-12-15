@@ -26,6 +26,7 @@ import (
 	"github.com/dexidp/dex/v2/server/internal"
 	"github.com/dexidp/dex/v2/server/oauth2"
 	"github.com/dexidp/dex/v2/server/signer"
+	"github.com/dexidp/dex/v2/server/tokens"
 	"github.com/dexidp/dex/v2/storage"
 	"github.com/dexidp/dex/v2/storage/memory"
 )
@@ -81,6 +82,7 @@ func (st *idJAGBearerSetup) idJAGClaims() map[string]any {
 		"scope":          "openid email chat.read",
 		"email":          "kilgore@kilgore.trout",
 		"email_verified": true,
+		"resource":       idJAGBearerResource,
 	}
 }
 
@@ -147,7 +149,8 @@ func TestJWTBearerIDJAG(t *testing.T) {
 
 		claims := accessTokenClaims(t, body["access_token"].(string))
 		require.Equal(t, st.ras.URL, claims["iss"])
-		require.Equal(t, "harness", claims["aud"], "bound to the harness when no resource is named")
+		require.Equal(t, idJAGBearerResource, claims["aud"], "bound to the resource the ID-JAG names")
+		require.Equal(t, "harness", claims["azp"], "the client is the authorized party")
 		require.Equal(t, "kilgore@kilgore.trout", claims["email"])
 
 		var sub internal.IDTokenSubject
@@ -392,7 +395,7 @@ func TestJWTBearerIDJAGNeedsTheGrantType(t *testing.T) {
 		Issuer:            "https://dex.example",
 		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode},
 		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
-			{Issuer: "https://idp.example", ConnectorID: "okta"},
+			{Issuer: "https://idp.example", ConnectorID: "okta", AllowedResources: []string{idJAGBearerResource}},
 		}},
 		Web:     WebConfig{Dir: "../web"},
 		Storage: memory.New(newLogger(t)),
@@ -407,7 +410,7 @@ func TestJWTBearerIDJAGRefusesOwnIssuer(t *testing.T) {
 		Issuer:            "https://dex.example/dex",
 		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode, oauth2.GrantTypeJWTBearer},
 		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
-			{Issuer: "https://dex.example/dex/", ConnectorID: "okta"},
+			{Issuer: "https://dex.example/dex/", ConnectorID: "okta", AllowedResources: []string{idJAGBearerResource}},
 		}},
 		Web:     WebConfig{Dir: "../web"},
 		Storage: memory.New(newLogger(t)),
@@ -418,7 +421,7 @@ func TestJWTBearerIDJAGRefusesOwnIssuer(t *testing.T) {
 }
 
 func TestValidateIDJAGBearerConfig(t *testing.T) {
-	ok := grants.IDJAGTrustedIssuer{Issuer: "https://idp.example", ConnectorID: "okta"}
+	ok := grants.IDJAGTrustedIssuer{Issuer: "https://idp.example", ConnectorID: "okta", AllowedResources: []string{idJAGBearerResource}}
 	require.NoError(t, grants.ValidateIDJAGBearerConfig(nil))
 	require.NoError(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok}}))
 
@@ -427,11 +430,12 @@ func TestValidateIDJAGBearerConfig(t *testing.T) {
 		"no connector":      {Issuer: "https://idp.example"},
 		"unknown alg":       {Issuer: "https://idp.example", ConnectorID: "okta", SigningAlgs: []string{"HS256"}},
 		"relative resource": {Issuer: "https://idp.example", ConnectorID: "okta", AllowedResources: []string{"/mcp"}},
+		"no resource":       {Issuer: "https://idp.example", ConnectorID: "okta"},
 	} {
 		require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ti}}), name)
 	}
 	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok, ok}}), "duplicate")
-	other := grants.IDJAGTrustedIssuer{Issuer: "https://other-idp.example", ConnectorID: "okta"}
+	other := grants.IDJAGTrustedIssuer{Issuer: "https://other-idp.example", ConnectorID: "okta", AllowedResources: []string{idJAGBearerResource}}
 	require.ErrorContains(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok, other}}),
 		"share connector", "two IdPs on one connector could issue tokens for each other's users")
 	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{}), "empty")
@@ -458,7 +462,7 @@ func TestJWTBearerIDJAGRefusesUnknownConnector(t *testing.T) {
 		Issuer:            "https://dex.example",
 		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode, oauth2.GrantTypeJWTBearer},
 		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
-			{Issuer: "https://idp.example", ConnectorID: "okta"},
+			{Issuer: "https://idp.example", ConnectorID: "okta", AllowedResources: []string{idJAGBearerResource}},
 		}},
 		Web:     WebConfig{Dir: "../web"},
 		Storage: st,
@@ -518,6 +522,9 @@ func newIDJAGStubRAS(t *testing.T, trusted grants.IDJAGTrustedIssuer, fetchTimeo
 	if trusted.ConnectorID == "" {
 		trusted.ConnectorID = "mock"
 	}
+	if trusted.AllowedResources == nil {
+		trusted.AllowedResources = []string{idJAGBearerResource}
+	}
 	ras, rasServer := newTestServer(t, func(c *Config) {
 		require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "harness", Secret: "harness-secret"}))
 		require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "other", Secret: "other-secret"}))
@@ -541,6 +548,7 @@ func signIDJAGWithKey(t *testing.T, key *rsa.PrivateKey, kid, iss, aud, clientID
 	payload, err := json.Marshal(map[string]any{
 		"iss": iss, "sub": "u1", "aud": aud, "client_id": clientID,
 		"jti": storage.NewID(), "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		"resource": idJAGBearerResource,
 	})
 	require.NoError(t, err)
 	jws, err := sig.Sign(payload)
@@ -688,12 +696,12 @@ func TestJWTBearerIDJAGUnknownKidDoesNotHammerTheIdP(t *testing.T) {
 func TestValidateIDJAGBearerConfigJWKSAndIssuerForms(t *testing.T) {
 	// An http jwksURI to a remote host would let a network attacker serve keys.
 	err := grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
-		{Issuer: "https://idp.example", ConnectorID: "okta", JWKSURI: "http://idp.example/keys"},
+		{Issuer: "https://idp.example", ConnectorID: "okta", JWKSURI: "http://idp.example/keys", AllowedResources: []string{idJAGBearerResource}},
 	}})
 	require.ErrorContains(t, err, "jwksURI")
 	err = grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
-		{Issuer: "https://idp.example", ConnectorID: "a"},
-		{Issuer: "https://idp.example/", ConnectorID: "b"},
+		{Issuer: "https://idp.example", ConnectorID: "a", AllowedResources: []string{idJAGBearerResource}},
+		{Issuer: "https://idp.example/", ConnectorID: "b", AllowedResources: []string{idJAGBearerResource}},
 	}})
 	require.ErrorContains(t, err, "listed twice", "a trailing slash does not make another issuer")
 }
@@ -725,5 +733,63 @@ func TestJWTBearerIDJAGRefusesConnectorForAnotherIdP(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+}
+
+// TestJWTBearerIDJAGNeedsAResource checks that every access token the grant
+// issues is bound to a resource: one bound to the client alone would pass for a
+// token the user got by signing in to that client.
+func TestJWTBearerIDJAGNeedsAResource(t *testing.T) {
+	st := newIDJAGBearerSetup(t, nil)
+	c := st.idJAGClaims()
+	delete(c, "resource")
+
+	code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, c, oauth2.JWTTypeIDJAG), nil)
+	require.Equal(t, http.StatusBadRequest, code, body)
+	require.Equal(t, "invalid_grant", body["error"])
+	require.Equal(t, 1.0, st.idJAGBearerRejections("no_resource"))
+}
+
+// TestUserInfoRefusesResourceBoundTokens checks that /userinfo answers a token
+// the user got by signing in, and not one bound to a resource: a relying party
+// that resolves bearer tokens there must not take a token for another resource
+// as a sign-in to itself.
+func TestUserInfoRefusesResourceBoundTokens(t *testing.T) {
+	st := newIDJAGBearerSetup(t, nil)
+	code, body := st.post(t, "harness", "harness-secret", signIDJAGBearer(t, st.idJAGClaims(), oauth2.JWTTypeIDJAG), nil)
+	require.Equal(t, http.StatusOK, code, body)
+
+	userinfo := func(token string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, st.ras.URL+"/userinfo", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		st.rasServer.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rr := userinfo(body["access_token"].(string))
+	require.Equal(t, http.StatusUnauthorized, rr.Code, rr.Body.String())
+	require.Contains(t, rr.Header().Get("WWW-Authenticate"), "invalid_token")
+	require.NotContains(t, rr.Body.String(), "kilgore@kilgore.trout", "no claims of the refused token")
+
+	// A sign-in token is still answered: one with the client as its audience,
+	// and one with the client as azp beside a cross-client peer that trusts it.
+	require.NoError(t, st.rasServer.storage.CreateClient(t.Context(), storage.Client{ID: "peer", Secret: "peer-secret", TrustedPeers: []string{"harness"}}))
+	client, err := st.rasServer.storage.GetClient(t.Context(), "harness")
+	require.NoError(t, err)
+	for name, scopes := range map[string][]string{
+		"client only":         {"openid", "email"},
+		"client and its peer": {"openid", "email", "audience:server:client_id:peer"},
+	} {
+		token, _, err := st.rasServer.issuer.SignAccessToken(t.Context(), tokens.Authorization{
+			Client:      client,
+			Claims:      storage.Claims{UserID: "u1", Email: "kilgore@kilgore.trout"},
+			Scopes:      scopes,
+			ConnectorID: "mock",
+		})
+		require.NoError(t, err)
+		rr := userinfo(token)
+		require.Equal(t, http.StatusOK, rr.Code, name+": "+rr.Body.String())
+		require.Contains(t, rr.Body.String(), "kilgore@kilgore.trout", name)
 	}
 }
