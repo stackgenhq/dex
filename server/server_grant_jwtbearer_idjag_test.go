@@ -793,3 +793,59 @@ func TestUserInfoRefusesResourceBoundTokens(t *testing.T) {
 		require.Contains(t, rr.Body.String(), "kilgore@kilgore.trout", name)
 	}
 }
+
+// TestJWTBearerIDJAGPinnedKeys checks an issuer whose keys are pinned in the
+// config: its ID-JAGs verify with no fetch (the issuer's host does not even
+// resolve), and an assertion signed with any other key is invalid_grant, never
+// the 503 of an unreachable IdP.
+func TestJWTBearerIDJAGPinnedKeys(t *testing.T) {
+	const issuer = "https://idp.invalid"
+	pinned, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	ras, rasServer := newIDJAGStubRAS(t, grants.IDJAGTrustedIssuer{
+		Issuer: issuer,
+		JWKS: &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+			{Key: &pinned.PublicKey, KeyID: "pinned", Algorithm: string(jose.RS256), Use: "sig"},
+		}},
+	}, time.Second)
+
+	t.Run("a pinned key verifies with no fetch", func(t *testing.T) {
+		require.Equal(t, http.StatusOK, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, pinned, "pinned", issuer, ras.URL, "harness")))
+		require.Equal(t, http.StatusOK, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, pinned, "", issuer, ras.URL, "harness")), "no kid tries every pinned key")
+	})
+	t.Run("another key is refused, not unavailable", func(t *testing.T) {
+		require.Equal(t, http.StatusBadRequest, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, other, "pinned", issuer, ras.URL, "harness")))
+		require.Equal(t, http.StatusBadRequest, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, other, "unknown", issuer, ras.URL, "harness")))
+	})
+}
+
+func TestValidateIDJAGBearerConfigPinnedKeys(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	public := jose.JSONWebKey{Key: &rsaKey.PublicKey, KeyID: "k", Algorithm: string(jose.RS256)}
+	for name, tc := range map[string]struct {
+		jwksURI string
+		keys    []jose.JSONWebKey
+		wantErr string
+	}{
+		"a public signing key":    {keys: []jose.JSONWebKey{public}},
+		"jwks and jwksURI":        {jwksURI: "https://idp.example/keys", keys: []jose.JSONWebKey{public}, wantErr: "not both"},
+		"an empty key set":        {keys: []jose.JSONWebKey{}, wantErr: "no keys"},
+		"a private key":           {keys: []jose.JSONWebKey{{Key: rsaKey, KeyID: "k"}}, wantErr: "private key"},
+		"an encryption key":       {keys: []jose.JSONWebKey{{Key: &rsaKey.PublicKey, KeyID: "k", Use: "enc"}}, wantErr: "not signing"},
+		"a key with no key in it": {keys: []jose.JSONWebKey{{KeyID: "k"}}, wantErr: "not a valid"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+				{Issuer: "https://idp.example", ConnectorID: "okta", JWKSURI: tc.jwksURI, JWKS: &jose.JSONWebKeySet{Keys: tc.keys}, AllowedResources: []string{idJAGBearerResource}},
+			}})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

@@ -712,3 +712,33 @@ enablePasswordDB: true
 		})
 	}
 }
+
+func TestUnmarshalIDJAGPinnedJWKS(t *testing.T) {
+	rawConfig := []byte(`
+oauth2:
+  idJAGTrustedIssuers:
+  - issuer: https://idp.example
+    connectorID: okta
+    jwks:
+      keys:
+      - kty: EC
+        crv: P-256
+        kid: e2e
+        alg: ES256
+        use: sig
+        "x": 85HALeGgdNWufj_D_W1OxwLBJKBjoufaD0xXlZ3appE
+        "y": 4vxMKVc5229jJpjxI4hSxdBb8wxBDsYfiRIAoAF7vc8
+`)
+	var c Config
+	if err := yaml.Unmarshal(rawConfig, &c); err != nil {
+		t.Fatalf("failed to decode config: %v", err)
+	}
+	issuers := c.OAuth2.IDJAGTrustedIssuers
+	if len(issuers) != 1 || issuers[0].JWKS == nil || len(issuers[0].JWKS.Keys) != 1 {
+		t.Fatalf("want one issuer with one pinned key, got %+v", issuers)
+	}
+	key := issuers[0].JWKS.Keys[0]
+	if key.KeyID != "e2e" || key.Algorithm != "ES256" || !key.IsPublic() || !key.Valid() {
+		t.Fatalf("pinned key not decoded as a public ES256 key: kid=%q alg=%q", key.KeyID, key.Algorithm)
+	}
+}

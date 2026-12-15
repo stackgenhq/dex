@@ -51,8 +51,10 @@ const (
 type issuerKeys struct {
 	issuer  string
 	jwksURI string // configured; empty means discover it on each fetch
-	client  *http.Client
-	now     func() time.Time
+	// pinned keys come from the config and are never fetched or replaced.
+	pinned bool
+	client *http.Client
+	now    func() time.Time
 
 	group singleflight.Group
 
@@ -63,10 +65,12 @@ type issuerKeys struct {
 	lastErr     error
 }
 
-func newIssuerKeys(issuer, jwksURI string, timeout time.Duration) *issuerKeys {
+func newIssuerKeys(issuer, jwksURI string, pinned []jose.JSONWebKey, timeout time.Duration) *issuerKeys {
 	return &issuerKeys{
 		issuer:  issuer,
 		jwksURI: jwksURI,
+		keys:    pinned,
+		pinned:  pinned != nil,
 		now:     time.Now,
 		client: &http.Client{
 			Timeout: timeout,
@@ -137,6 +141,10 @@ func verifyWithKeys(keys []jose.JSONWebKey, jws *jose.JSONWebSignature) (payload
 // refresh fetches the keys unless the last fetch was too recent. Within the
 // interval it reports the last fetch's error, if any.
 func (k *issuerKeys) refresh(ctx context.Context) error {
+	if k.pinned {
+		// Nothing to fetch: an assertion no pinned key verifies is refused.
+		return nil
+	}
 	k.mu.Lock()
 	if k.now().Before(k.nextAttempt) {
 		err := k.lastErr

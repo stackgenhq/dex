@@ -286,6 +286,10 @@ type IDJAGTrustedIssuer struct {
 	// JWKSURI is where the IdP publishes its signing keys. Defaults to the
 	// jwks_uri in the issuer's OpenID Connect discovery document.
 	JWKSURI string `json:"jwksURI"`
+	// JWKS pins the IdP's public signing keys (a JSON Web Key Set), so dex
+	// never fetches them. Set it or jwksURI, not both. In YAML, quote an EC
+	// key's "y" (and "x"): unquoted, YAML 1.1 reads the key y as true.
+	JWKS *jose.JSONWebKeySet `json:"jwks"`
 	// ConnectorID is the connector the IdP's users sign in through; the
 	// ID-JAG's sub is that connector's user ID.
 	ConnectorID string `json:"connectorID"`
