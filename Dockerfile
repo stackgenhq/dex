@@ -61,14 +61,11 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 # For Dependabot to detect base image versions
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine
 
-# 3.24.4's rootfs ships packages the v3.24 repo has since patched: zlib
-# 1.3.2-r1 (1.4-r0), OpenSSL 3.5.9-r0 (3.5.10-r0: CVE-2026-107494,
-# CVE-2026-124709) and busybox 1.37.0-r31 (r32: CVE-2026-140044). Pinned so a
-# rebuild is reproducible; drop the pins once a newer alpine image has them.
-RUN apk add --no-cache \
-      'zlib=1.4-r0' \
-      'libcrypto3=3.5.10-r0' 'libssl3=3.5.10-r0' \
-      'busybox=1.37.0-r32' 'busybox-binsh=1.37.0-r32' 'ssl_client=1.37.0-r32'
+# 3.24.4's rootfs ships packages the v3.24 repo has since patched (zlib,
+# OpenSSL: CVE-2026-107494 and CVE-2026-124709, busybox: CVE-2026-140044).
+# Upgrade rather than pin "=x-rN": the Alpine repo keeps only each package's
+# newest build, so an exact pin stops building at its next patch release.
+RUN apk upgrade --no-cache
 
 FROM alpine AS user-setup
 RUN addgroup -g 1001 -S dex && adduser -u 1001 -S -G dex -D -H -s /sbin/nologin dex
