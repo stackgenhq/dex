@@ -44,6 +44,15 @@ func NewAPI(s storage.Storage, logger *slog.Logger, version string, conns *conne
 // Option configures the API server.
 type Option func(*dexAPI)
 
+// WithReservedClientIDs refuses creating a client whose ID is in ids through
+// the API: they are ID-JAG resources, and a client with such an ID would take
+// tokens issued for that resource as sign-ins.
+func WithReservedClientIDs(ids []string) Option {
+	return func(d *dexAPI) {
+		d.reservedClientIDs = append(d.reservedClientIDs, ids...)
+	}
+}
+
 // WithPinnedConnectors refuses deleting a connector in ids, or changing its
 // type or config, through the API. An ID-JAG trusted issuer maps its subjects
 // onto its connector's user IDs: swapping the connector underneath would hand
@@ -65,7 +74,8 @@ type dexAPI struct {
 	backchannel *backchannel.Notifier
 	refresh     *tokens.RefreshStore
 
-	pinnedConnectors []string
+	pinnedConnectors  []string
+	reservedClientIDs []string
 }
 
 func (d dexAPI) GetVersion(ctx context.Context, req *api.VersionReq) (*api.VersionResp, error) {

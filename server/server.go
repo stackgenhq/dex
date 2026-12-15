@@ -150,6 +150,9 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 	if err := checkIDJAGConnectors(ctx, c); err != nil {
 		return nil, err
 	}
+	if err := checkIDJAGResources(ctx, c); err != nil {
+		return nil, err
+	}
 
 	if featureflags.SessionsEnabled.Enabled() {
 		s.logger.InfoContext(ctx, "sessions feature flag is enabled")
@@ -173,6 +176,43 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 	s.startGarbageCollection(ctx, value(c.GCFrequency, 5*time.Minute), rc.now)
 
 	return s, nil
+}
+
+// checkIDJAGResources refuses an ID-JAG allowed resource that is also a
+// client's ID. A token for that resource has aud = that client: the shape of a
+// token the user got by signing in to it, which its relying parties (and
+// /userinfo, when the client is the one redeeming) would take for a sign-in.
+// Clients the API creates later are refused those IDs (see
+// apiserver.WithReservedClientIDs).
+func checkIDJAGResources(ctx context.Context, c Config) error {
+	if c.IDJAGBearer == nil {
+		return nil
+	}
+	clients, err := c.Storage.ListClients(ctx)
+	if err != nil {
+		return fmt.Errorf("server: failed to list clients: %v", err)
+	}
+	for _, t := range c.IDJAGBearer.TrustedIssuers {
+		for _, r := range t.AllowedResources {
+			if slices.ContainsFunc(clients, func(cl storage.Client) bool { return cl.ID == r }) {
+				return fmt.Errorf("server: ID-JAG trusted issuer %q: allowed resource %q is also a client ID; a token for it would pass for a sign-in to that client", t.Issuer, r)
+			}
+		}
+	}
+	return nil
+}
+
+// IDJAGResources lists every resource an ID-JAG trusted issuer allows, for
+// keeping them apart from client IDs.
+func IDJAGResources(c *grants.IDJAGBearerConfig) []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	for _, t := range c.TrustedIssuers {
+		out = append(out, t.AllowedResources...)
+	}
+	return out
 }
 
 // checkIDJAGConnectors refuses an ID-JAG trusted issuer whose connector does
