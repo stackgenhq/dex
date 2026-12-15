@@ -604,6 +604,12 @@ func TestDocumentValidate(t *testing.T) {
 		{"https without a host", func(d *Document) { d.RedirectURIs = []string{"https:///cb"} }, false},
 		{"redirect with user info", func(d *Document) { d.RedirectURIs = []string{"https://user@app.example.com/cb"} }, false},
 		{"redirect with a fragment", func(d *Document) { d.RedirectURIs = []string{"https://app.example.com/cb#x"} }, false},
+		{"private-use scheme of a sibling app (same site)", func(d *Document) { d.RedirectURIs = []string{"com.example.mobile:/cb"} }, true},
+		{"private-use scheme of another domain (§7.1)", func(d *Document) { d.RedirectURIs = []string{"com.other.app:/cb"} }, false},
+		{"private-use scheme with no path", func(d *Document) { d.RedirectURIs = []string{"com.example.app:"} }, false},
+		{"private-use scheme with only a query", func(d *Document) { d.RedirectURIs = []string{"com.example.app:?x=1"} }, false},
+		{"private-use scheme with a host", func(d *Document) { d.RedirectURIs = []string{"com.example.app://evil.com/cb"} }, false},
+		{"private-use scheme on a public suffix only", func(d *Document) { d.RedirectURIs = []string{"com.app:/cb"} }, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -781,4 +787,101 @@ func TestResolveServesCachedCopyWhenFetchLimited(t *testing.T) {
 	require.NoError(t, err, "a document fetched earlier is still served")
 	require.Equal(t, id, c.ID)
 	require.Equal(t, 1.0, outcomeCount(r, OutcomeStaleServed))
+}
+
+func TestResolveRefusesNonCanonicalHosts(t *testing.T) {
+	ds := newDocServer(t)
+	r, _, _ := newTestResolver(t, ds, func(c *Config) { c.IssuerURL = "https://dex.example.com/dex" })
+	for _, id := range []string{
+		"https://victim.com./client.json",           // trailing dot
+		"https://\uff56ictim.com/client.json",       // fullwidth letter, mapped by IDNA
+		"https://b\u00fccher.example/client.json",   // Unicode: must be punycode
+		"https://[2001:4860:0:0::8888]/client.json", // non-canonical IPv6
+		"https://[::ffff:8.8.8.8]/client.json",      // IPv4-mapped IPv6
+		"https://dex.example.com:443/x/client.json", // dex's own origin, explicit port
+		"https://DEX.example.com/x/client.json",     // dex's own origin, other case
+		"https://dex.example.com./x/client.json",    // dex's own origin, trailing dot
+	} {
+		_, err := r.Resolve(t.Context(), id)
+		require.ErrorIs(t, err, ErrHostNotAllowed, id)
+	}
+	require.Empty(t, r.cache)
+	require.Zero(t, ds.hits.Load())
+}
+
+func TestCanonicalHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"Example.COM":         "example.com",
+		"example.com.":        "example.com",
+		"\uff45xample.com":    "example.com",
+		"b\u00fccher.example": "xn--bcher-kva.example",
+		"2001:4860:0:0::8888": "2001:4860::8888",
+		"::ffff:8.8.8.8":      "8.8.8.8",
+	} {
+		got, ok := canonicalHost(in)
+		require.True(t, ok, in)
+		require.Equal(t, want, got, in)
+	}
+}
+
+func TestAllowFetchBudgets(t *testing.T) {
+	t.Run("many hosts do not reset a host's budget", func(t *testing.T) {
+		ds := newDocServer(t)
+		r, _, _ := newTestResolver(t, ds, func(c *Config) {
+			c.MaxCacheEntries = 4
+			c.MaxFetchesPerSecond = 1000
+			c.MaxFetchesPerHostPerMinute = 6 // a budget of 1
+		})
+		require.True(t, r.allowFetch("victim.example", false))
+		require.False(t, r.allowFetch("victim.example", false))
+		for i := range 50 {
+			r.allowFetch(fmt.Sprintf("junk-%d.example", i), false)
+		}
+		require.False(t, r.allowFetch("victim.example", false), "the victim's spent budget is not forgotten")
+		require.LessOrEqual(t, len(r.hostLimits), 4)
+	})
+
+	t.Run("a global refusal costs the host nothing", func(t *testing.T) {
+		ds := newDocServer(t)
+		r, clk, _ := newTestResolver(t, ds, func(c *Config) {
+			c.MaxFetchesPerSecond = 1 // a budget of 2
+			c.MaxFetchesPerHostPerMinute = 6
+		})
+		require.True(t, r.allowFetch("a.example", false))
+		require.True(t, r.allowFetch("b.example", false))
+		require.False(t, r.allowFetch("victim.example", false), "global budget spent")
+		clk.Advance(time.Second)
+		require.True(t, r.allowFetch("victim.example", false), "the victim's own budget was not taken by the refusal")
+	})
+
+	t.Run("refetching a known document skips the global budget", func(t *testing.T) {
+		ds := newDocServer(t)
+		r, _, _ := newTestResolver(t, ds, func(c *Config) { c.MaxFetchesPerSecond = 1 })
+		require.True(t, r.allowFetch("a.example", false))
+		require.True(t, r.allowFetch("b.example", false))
+		require.False(t, r.allowFetch("c.example", false))
+		require.True(t, r.allowFetch("known.example", true))
+	})
+}
+
+func TestResolveEvictsLeastRecentlyUsedDocument(t *testing.T) {
+	ds := newDocServer(t)
+	r, clk, _ := newTestResolver(t, ds, func(c *Config) { c.MaxCacheEntries = 2 })
+	a := ds.serveDoc("/a.json", goodDoc, nil)
+	b := ds.serveDoc("/b.json", goodDoc, nil)
+	for _, id := range []string{a, b} {
+		_, err := r.Resolve(t.Context(), id)
+		require.NoError(t, err)
+		clk.Advance(time.Second)
+	}
+	_, err := r.Resolve(t.Context(), a) // a is now the most recently used
+	require.NoError(t, err)
+	clk.Advance(time.Second)
+
+	c := ds.serveDoc("/c.json", goodDoc, nil)
+	_, err = r.Resolve(t.Context(), c)
+	require.NoError(t, err)
+	require.Contains(t, r.cache, a, "a client in use stays cached")
+	require.Contains(t, r.cache, c)
+	require.NotContains(t, r.cache, b)
 }

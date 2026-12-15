@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/dexidp/dex/api/v2"
@@ -101,6 +102,10 @@ func (d dexAPI) UpdateConnector(ctx context.Context, req *api.UpdateConnectorReq
 		}
 	}
 
+	if (req.NewType != "" || len(req.NewConfig) != 0) && slices.Contains(d.pinnedConnectors, req.Id) {
+		return nil, fmt.Errorf("connector %q is used by an ID-JAG trusted issuer: its type and config can only change in the config file", req.Id)
+	}
+
 	updater := func(old storage.Connector) (storage.Connector, error) {
 		if req.NewType != "" {
 			old.Type = req.NewType
@@ -143,6 +148,10 @@ func (d dexAPI) DeleteConnector(ctx context.Context, req *api.DeleteConnectorReq
 
 	if req.Id == "" {
 		return nil, errors.New("no id supplied")
+	}
+
+	if slices.Contains(d.pinnedConnectors, req.Id) {
+		return nil, fmt.Errorf("connector %q is used by an ID-JAG trusted issuer and cannot be deleted through the API", req.Id)
 	}
 
 	err := d.s.DeleteConnector(ctx, req.Id)

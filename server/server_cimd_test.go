@@ -228,6 +228,7 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 				loc := authorize(t, tc.params)
 				require.Equal(t, redirect, loc.Scheme+"://"+loc.Host+loc.Path, "the error goes back to the client")
 				require.Equal(t, tc.wantErr, loc.Query().Get("error"), loc.Query().Get("error_description"))
+				require.Contains(t, loc.Query().Get("error_description"), "metadata document", "refused by the metadata-document rule, not a generic one")
 			})
 		}
 

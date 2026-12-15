@@ -35,4 +35,7 @@ func TestClientIDMetadataDocumentsToServerConfig(t *testing.T) {
 
 	_, err = ClientIDMetadataDocuments{FetchTimeout: "soon"}.ToServerConfig()
 	require.ErrorContains(t, err, "fetchTimeout")
+
+	_, err = ClientIDMetadataDocuments{MaxFetchesPerSecond: -1}.ToServerConfig()
+	require.ErrorContains(t, err, "must not be negative")
 }

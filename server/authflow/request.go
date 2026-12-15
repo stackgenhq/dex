@@ -279,6 +279,13 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Unsupported PKCE challenge method (%q).", codeChallengeMethod)
 	}
 
+	// A metadata-document client is a public client anyone can name, so its
+	// code must be bound with S256: "plain" sends the verifier itself in the
+	// front channel (OAuth 2.1 §4.1.1, RFC 9700 §2.1.1).
+	if client.ClientIDMetadataDocument && (codeChallenge == "" || codeChallengeMethod != oauth2.PKCEMethodS256) {
+		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Clients identified by a metadata document must use PKCE with code_challenge_method S256.")
+	}
+
 	// Enforce PKCE if configured.
 	// https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-12#section-4.1.1
 	if h.PKCE.Enforce && codeChallenge == "" {
@@ -293,13 +300,6 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 	if client.Public && codeChallenge == "" &&
 		redirectURI != oauth2.DeviceCallbackURI && redirectURI != h.IssuerURL.AbsPath(oauth2.DeviceCallbackURI) {
 		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Public clients must use PKCE (code_challenge required).")
-	}
-
-	// A metadata-document client is a public client anyone can name, so its
-	// code must be bound with S256: "plain" sends the verifier itself in the
-	// front channel (OAuth 2.1 §4.1.1, RFC 9700 §2.1.1).
-	if client.ClientIDMetadataDocument && (codeChallenge == "" || codeChallengeMethod != oauth2.PKCEMethodS256) {
-		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Clients identified by a metadata document must use PKCE with code_challenge_method S256.")
 	}
 
 	var (

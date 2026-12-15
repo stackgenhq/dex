@@ -1,15 +1,19 @@
 package server
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -464,71 +468,262 @@ func TestJWTBearerIDJAGRefusesUnknownConnector(t *testing.T) {
 	require.ErrorContains(t, err, `connector "okta", which does not exist`)
 }
 
+// idJAGIssuerStub is a trusted issuer whose discovery and JWKS endpoints the
+// test controls, counting the requests each gets.
+type idJAGIssuerStub struct {
+	*httptest.Server
+	discoveryHits, jwksHits atomic.Int64
+	// handler answers both paths when set; otherwise discovery points at
+	// /keys, which serves testKey's public key under kid "k1".
+	handler http.HandlerFunc
+	// discoveredIssuer overrides the issuer the discovery document names.
+	discoveredIssuer string
+}
+
+func newIDJAGIssuerStub(t *testing.T, handler http.HandlerFunc) *idJAGIssuerStub {
+	t.Helper()
+	st := &idJAGIssuerStub{handler: handler}
+	st.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			st.discoveryHits.Add(1)
+		case "/keys":
+			st.jwksHits.Add(1)
+		}
+		if st.handler != nil {
+			st.handler(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			iss := st.URL
+			if st.discoveredIssuer != "" {
+				iss = st.discoveredIssuer
+			}
+			json.NewEncoder(w).Encode(map[string]string{"issuer": iss, "jwks_uri": st.URL + "/keys"})
+		case "/keys":
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &testKey.PublicKey, KeyID: "k1", Algorithm: string(jose.RS256), Use: "sig"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(st.Close)
+	return st
+}
+
+// newIDJAGStubRAS starts a Resource Authorization Server trusting issuer.
+func newIDJAGStubRAS(t *testing.T, trusted grants.IDJAGTrustedIssuer, fetchTimeout time.Duration) (*httptest.Server, *Server) {
+	t.Helper()
+	if trusted.ConnectorID == "" {
+		trusted.ConnectorID = "mock"
+	}
+	ras, rasServer := newTestServer(t, func(c *Config) {
+		require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "harness", Secret: "harness-secret"}))
+		require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "other", Secret: "other-secret"}))
+		c.AllowedGrantTypes = append(c.AllowedGrantTypes, oauth2.GrantTypeJWTBearer)
+		c.IDJAGBearer = &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{trusted}, FetchTimeout: fetchTimeout}
+	})
+	t.Cleanup(ras.Close)
+	return ras, rasServer
+}
+
+// signIDJAGWithKey signs an ID-JAG for client harness from iss with key and kid.
+func signIDJAGWithKey(t *testing.T, key *rsa.PrivateKey, kid, iss, aud, clientID string) string {
+	t.Helper()
+	now := time.Now()
+	opts := (&jose.SignerOptions{}).WithType(jose.ContentType(oauth2.JWTTypeIDJAG))
+	if kid != "" {
+		opts = opts.WithHeader(jose.HeaderKey("kid"), kid)
+	}
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key}, opts)
+	require.NoError(t, err)
+	payload, err := json.Marshal(map[string]any{
+		"iss": iss, "sub": "u1", "aud": aud, "client_id": clientID,
+		"jti": storage.NewID(), "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+	})
+	require.NoError(t, err)
+	jws, err := sig.Sign(payload)
+	require.NoError(t, err)
+	out, err := jws.CompactSerialize()
+	require.NoError(t, err)
+	return out
+}
+
+func redeemIDJAG(t *testing.T, ctx context.Context, s *Server, ras *httptest.Server, clientID, assertion string) int {
+	t.Helper()
+	vals := url.Values{
+		"grant_type":    {oauth2.GrantTypeJWTBearer},
+		"assertion":     {assertion},
+		"client_id":     {clientID},
+		"client_secret": {clientID + "-secret"},
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, ras.URL+"/token", strings.NewReader(vals.Encode()))
+	req.Header.Set("content-type", "application/x-www-form-urlencoded")
+	s.ServeHTTP(rr, req)
+	return rr.Code
+}
+
 // TestJWTBearerIDJAGHungIssuer checks that an IdP that never answers cannot
-// hold up the token endpoint: discovery and key fetches are bounded by the
-// fetch timeout, and a stuck fetch does not block the requests after it.
+// hold up the token endpoint: fetches are bounded by the fetch timeout,
+// concurrent requests share one fetch instead of queueing behind a lock, and an
+// unreachable IdP is a 503, not invalid_grant.
 func TestJWTBearerIDJAGHungIssuer(t *testing.T) {
+	const timeout = 400 * time.Millisecond
 	for _, tc := range []struct {
-		name       string
-		jwksPath   string
-		wantStatus int
+		name     string
+		jwksPath string
 	}{
-		{"discovery", "", http.StatusServiceUnavailable},
-		{"signing keys", "/keys", http.StatusBadRequest},
+		{"discovery", ""},
+		{"signing keys", "/keys"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := make(chan struct{})
-			hung := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			hung := newIDJAGIssuerStub(t, func(_ http.ResponseWriter, r *http.Request) {
 				select {
 				case <-release:
 				case <-r.Context().Done():
 				}
-			}))
-			t.Cleanup(hung.Close)
+			})
 			t.Cleanup(func() { close(release) })
-
-			trusted := grants.IDJAGTrustedIssuer{Issuer: hung.URL, ConnectorID: "mock", AllowedResources: []string{idJAGBearerResource}}
+			trusted := grants.IDJAGTrustedIssuer{Issuer: hung.URL, AllowedResources: []string{idJAGBearerResource}}
 			if tc.jwksPath != "" {
 				trusted.JWKSURI = hung.URL + tc.jwksPath
 			}
-			ras, rasServer := newTestServer(t, func(c *Config) {
-				require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "harness", Secret: "harness-secret"}))
-				c.AllowedGrantTypes = append(c.AllowedGrantTypes, oauth2.GrantTypeJWTBearer)
-				c.IDJAGBearer = &grants.IDJAGBearerConfig{
-					TrustedIssuers: []grants.IDJAGTrustedIssuer{trusted},
-					FetchTimeout:   200 * time.Millisecond,
-				}
-			})
-			t.Cleanup(ras.Close)
-
-			redeem := func() int {
-				now := time.Now()
-				assertion := signIDJAGBearer(t, map[string]any{
-					"iss": hung.URL, "sub": "u1", "aud": ras.URL, "client_id": "harness",
-					"jti": storage.NewID(), "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
-				}, oauth2.JWTTypeIDJAG)
-				return postToken(t, rasServer, ras, url.Values{
-					"grant_type":    {oauth2.GrantTypeJWTBearer},
-					"assertion":     {assertion},
-					"client_id":     {"harness"},
-					"client_secret": {"harness-secret"},
-				}).Code
-			}
+			ras, rasServer := newIDJAGStubRAS(t, trusted, timeout)
 
 			start := time.Now()
-			codes := make(chan int, 3)
+			codes := make(chan int, 8)
 			var wg sync.WaitGroup
-			for range 3 {
-				wg.Go(func() { codes <- redeem() })
+			for range 8 {
+				wg.Go(func() {
+					codes <- redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", hung.URL, ras.URL, "harness"))
+				})
 			}
 			wg.Wait()
 			close(codes)
 			for code := range codes {
-				require.Equal(t, tc.wantStatus, code)
+				require.Equal(t, http.StatusServiceUnavailable, code, "an unreachable IdP is temporarily_unavailable")
 			}
-			// And again: an earlier stuck fetch does not block the next one.
-			require.Equal(t, tc.wantStatus, redeem())
-			require.Less(t, time.Since(start), 5*time.Second, "calls to the IdP are bounded by the fetch timeout")
+			// Eight requests queued behind one lock would take 8 timeouts.
+			require.Less(t, time.Since(start), 3*timeout, "concurrent requests share one bounded fetch")
+
+			// Within the backoff, requests fail at once without another fetch.
+			start = time.Now()
+			require.Equal(t, http.StatusServiceUnavailable, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", hung.URL, ras.URL, "harness")))
+			require.Less(t, time.Since(start), timeout)
+		})
+	}
+}
+
+// TestJWTBearerIDJAGRequestCancelStopsWaiting checks that a request stops
+// waiting for the IdP when its own context ends, whatever the fetch timeout.
+func TestJWTBearerIDJAGRequestCancelStopsWaiting(t *testing.T) {
+	release := make(chan struct{})
+	hung := newIDJAGIssuerStub(t, func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	t.Cleanup(func() { close(release) })
+	ras, rasServer := newIDJAGStubRAS(t, grants.IDJAGTrustedIssuer{Issuer: hung.URL, JWKSURI: hung.URL + "/keys"}, time.Minute)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	code := redeemIDJAG(t, ctx, rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", hung.URL, ras.URL, "harness"))
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+// TestJWTBearerIDJAGFetchBackoff checks that a failing IdP is not contacted on
+// every request.
+func TestJWTBearerIDJAGFetchBackoff(t *testing.T) {
+	failing := newIDJAGIssuerStub(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	ras, rasServer := newIDJAGStubRAS(t, grants.IDJAGTrustedIssuer{Issuer: failing.URL}, 0)
+	for range 20 {
+		require.Equal(t, http.StatusServiceUnavailable, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", failing.URL, ras.URL, "harness")))
+	}
+	require.LessOrEqual(t, failing.discoveryHits.Load(), int64(2), "failures back off instead of refetching per request")
+}
+
+// TestJWTBearerIDJAGDiscoveryIssuerMismatch checks that a discovery document
+// naming another issuer (here, without the configured trailing slash) is
+// refused and reported as the IdP being unavailable, with a backoff.
+func TestJWTBearerIDJAGDiscoveryIssuerMismatch(t *testing.T) {
+	stub := newIDJAGIssuerStub(t, nil)
+	stub.discoveredIssuer = stub.URL + "/other"
+	ras, rasServer := newIDJAGStubRAS(t, grants.IDJAGTrustedIssuer{Issuer: stub.URL}, 0)
+	for range 5 {
+		require.Equal(t, http.StatusServiceUnavailable, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", stub.URL, ras.URL, "harness")))
+	}
+	require.Zero(t, stub.jwksHits.Load(), "keys are never read from a document for another issuer")
+	require.LessOrEqual(t, stub.discoveryHits.Load(), int64(2))
+}
+
+// TestJWTBearerIDJAGUnknownKidDoesNotHammerTheIdP checks that assertions naming
+// unknown keys, or meant for another client, cannot make dex refetch the IdP's
+// keys on every request, and that a real key still verifies.
+func TestJWTBearerIDJAGUnknownKidDoesNotHammerTheIdP(t *testing.T) {
+	stub := newIDJAGIssuerStub(t, nil)
+	ras, rasServer := newIDJAGStubRAS(t, grants.IDJAGTrustedIssuer{Issuer: stub.URL, JWKSURI: stub.URL + "/keys", AllowedClientIDs: []string{"harness"}}, 0)
+
+	require.Equal(t, http.StatusOK, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, testKey, "k1", stub.URL, ras.URL, "harness")))
+
+	forger, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	for i := range 20 {
+		code := redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, forger, fmt.Sprintf("forged-%d", i), stub.URL, ras.URL, "harness"))
+		require.Equal(t, http.StatusBadRequest, code)
+		// Refused before any fetch: the assertion names another client, or
+		// the client is not allowed for this issuer.
+		require.Equal(t, http.StatusBadRequest, redeemIDJAG(t, t.Context(), rasServer, ras, "harness", signIDJAGWithKey(t, forger, "x", stub.URL, ras.URL, "other")))
+		require.Equal(t, http.StatusBadRequest, redeemIDJAG(t, t.Context(), rasServer, ras, "other", signIDJAGWithKey(t, forger, "x", stub.URL, ras.URL, "other")))
+	}
+	require.LessOrEqual(t, stub.jwksHits.Load(), int64(3), "unknown kids refetch at most once per refresh interval")
+}
+
+func TestValidateIDJAGBearerConfigJWKSAndIssuerForms(t *testing.T) {
+	// An http jwksURI to a remote host would let a network attacker serve keys.
+	err := grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+		{Issuer: "https://idp.example", ConnectorID: "okta", JWKSURI: "http://idp.example/keys"},
+	}})
+	require.ErrorContains(t, err, "jwksURI")
+	err = grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+		{Issuer: "https://idp.example", ConnectorID: "a"},
+		{Issuer: "https://idp.example/", ConnectorID: "b"},
+	}})
+	require.ErrorContains(t, err, "listed twice", "a trailing slash does not make another issuer")
+}
+
+func TestJWTBearerIDJAGRefusesConnectorForAnotherIdP(t *testing.T) {
+	logger := newLogger(t)
+	for name, tc := range map[string]struct {
+		connIssuer string
+		wantErr    string
+	}{
+		"other IdP":         {"https://idp-a.example", "another identity provider"},
+		"same host":         {"https://idp-b.example/oauth2/default", ""},
+		"no issuer in conf": {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := memory.New(logger)
+			conn := mockConnector("okta")
+			if tc.connIssuer != "" {
+				conn.Config = []byte(`{"issuer":"` + tc.connIssuer + `"}`)
+			}
+			require.NoError(t, st.CreateConnector(t.Context(), conn))
+			err := checkIDJAGConnectors(t.Context(), Config{
+				Storage:     st,
+				IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{{Issuer: "https://idp-b.example", ConnectorID: "okta"}}},
+			})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }

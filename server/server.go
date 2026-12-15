@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -184,9 +187,35 @@ func checkIDJAGConnectors(ctx context.Context, c Config) error {
 		return fmt.Errorf("server: failed to list connectors: %v", err)
 	}
 	for _, t := range c.IDJAGBearer.TrustedIssuers {
-		if !slices.ContainsFunc(conns, func(conn storage.Connector) bool { return conn.ID == t.ConnectorID }) {
+		i := slices.IndexFunc(conns, func(conn storage.Connector) bool { return conn.ID == t.ConnectorID })
+		if i < 0 {
 			return fmt.Errorf("server: ID-JAG trusted issuer %q names connector %q, which does not exist", t.Issuer, t.ConnectorID)
 		}
+		if err := idJAGConnectorMatchesIssuer(t.Issuer, conns[i]); err != nil {
+			return fmt.Errorf("server: ID-JAG trusted issuer %q: %w", t.Issuer, err)
+		}
+	}
+	return nil
+}
+
+// idJAGConnectorMatchesIssuer refuses a connector whose upstream is another
+// identity provider. An ID-JAG's sub becomes a user ID of the connector, so
+// mapping IdP B onto a connector for IdP A would let B issue tokens for A's
+// users. Only connectors that name their upstream with an issuer (oidc and
+// similar) can be checked; the host must match, since one IdP may publish
+// ID-JAGs and logins under different paths (an Okta org and its custom
+// authorization servers, say).
+func idJAGConnectorMatchesIssuer(issuer string, conn storage.Connector) error {
+	var cfg struct {
+		Issuer string `json:"issuer"`
+	}
+	if len(conn.Config) == 0 || json.Unmarshal(conn.Config, &cfg) != nil || cfg.Issuer == "" {
+		return nil
+	}
+	want, err1 := url.Parse(issuer)
+	got, err2 := url.Parse(cfg.Issuer)
+	if err1 != nil || err2 != nil || !strings.EqualFold(want.Hostname(), got.Hostname()) {
+		return fmt.Errorf("connector %q signs users in through %q, another identity provider; each ID-JAG issuer needs a connector for that same provider", conn.ID, cfg.Issuer)
 	}
 	return nil
 }

@@ -134,3 +134,34 @@ func TestConnectorCacheInvalidation(t *testing.T) {
 		t.Errorf("failed to login with third password, UpdateConnector might be missing cache invalidation")
 	}
 }
+
+func TestPinnedConnectors(t *testing.T) {
+	t.Setenv("DEX_API_CONNECTORS_CRUD", "true")
+	logger := newLogger(t)
+	s := memory.New(logger)
+	apiServer := NewAPI(s, logger, "test", nil, nil, nil, WithPinnedConnectors([]string{"okta"}))
+	ctx := context.Background()
+
+	for _, id := range []string{"okta", "github"} {
+		_, err := apiServer.CreateConnector(ctx, &api.CreateConnectorReq{Connector: &api.Connector{Id: id, Type: "oidc", Name: id, Config: []byte(`{}`)}})
+		if err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	if _, err := apiServer.DeleteConnector(ctx, &api.DeleteConnectorReq{Id: "okta"}); err == nil {
+		t.Fatal("a connector an ID-JAG issuer uses must not be deleted through the API")
+	}
+	if _, err := apiServer.UpdateConnector(ctx, &api.UpdateConnectorReq{Id: "okta", NewConfig: []byte(`{"issuer":"https://other.example"}`)}); err == nil {
+		t.Fatal("its config must not change through the API")
+	}
+	if _, err := apiServer.UpdateConnector(ctx, &api.UpdateConnectorReq{Id: "okta", NewType: "github"}); err == nil {
+		t.Fatal("its type must not change through the API")
+	}
+	if _, err := apiServer.UpdateConnector(ctx, &api.UpdateConnectorReq{Id: "okta", NewName: "Okta SSO"}); err != nil {
+		t.Fatalf("renaming is harmless: %v", err)
+	}
+	if _, err := apiServer.DeleteConnector(ctx, &api.DeleteConnectorReq{Id: "github"}); err != nil {
+		t.Fatalf("other connectors are unaffected: %v", err)
+	}
+}
