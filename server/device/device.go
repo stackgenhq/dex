@@ -379,6 +379,12 @@ func (h *Handler) completeDeviceAuthorization(w http.ResponseWriter, r *http.Req
 		}
 		return "", &deviceFlowError{status: http.StatusUnauthorized, code: oauth2.InvalidClient, message: "Invalid client credentials."}
 	}
+	// A confidential client with no secret cannot authenticate: "" would match
+	// a request that sends none. A public client has no secret to check.
+	if !client.Public && client.Secret == "" {
+		h.Logger.ErrorContext(ctx, "confidential client has no secret", "client_id", client.ID)
+		return "", &deviceFlowError{status: http.StatusUnauthorized, code: oauth2.InvalidClient, message: "Invalid client credentials."}
+	}
 	// Constant-time comparison of the client secret, matching grants.go's client
 	// authentication, so the compare does not leak the secret via timing.
 	if subtle.ConstantTimeCompare([]byte(client.Secret), []byte(deviceReq.ClientSecret)) != 1 {

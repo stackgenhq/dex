@@ -66,6 +66,9 @@ func TestDeviceCallback(t *testing.T) {
 		testAuthCode           storage.AuthCode
 		testDeviceRequest      storage.DeviceRequest
 		testDeviceToken        storage.DeviceToken
+		// confidentialNoSecret makes the client confidential with an empty
+		// secret, which must never authenticate.
+		confidentialNoSecret bool
 	}{
 		{
 			testName: "Missing State",
@@ -247,6 +250,15 @@ func TestDeviceCallback(t *testing.T) {
 			expectedResponseCode: http.StatusBadRequest,
 		},
 		{
+			testName:             "Confidential client with no secret",
+			values:               baseFormValues,
+			testAuthCode:         baseAuthCode,
+			testDeviceRequest:    baseDeviceRequest,
+			testDeviceToken:      baseDeviceToken,
+			confidentialNoSecret: true,
+			expectedResponseCode: http.StatusUnauthorized,
+		},
+		{
 			testName:             "Successful Exchange",
 			values:               baseFormValues,
 			testAuthCode:         baseAuthCode,
@@ -292,6 +304,7 @@ func TestDeviceCallback(t *testing.T) {
 			client := storage.Client{
 				ID:           "testclient",
 				Secret:       "",
+				Public:       !tc.confidentialNoSecret,
 				RedirectURIs: []string{oauth2.DeviceCallbackURI},
 			}
 			if err := s.storage.CreateClient(ctx, client); err != nil {
