@@ -21,6 +21,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
 
 	"github.com/dexidp/dex/v2/storage"
 )
@@ -39,6 +40,13 @@ const (
 	// results).
 	DefaultFailureRetryInterval = 10 * time.Second
 	DefaultMaxCacheEntries      = 1024
+	// DefaultMaxFetchesPerSecond caps document fetches across all hosts.
+	// Fetches happen only on cache misses, so this bounds how fast an
+	// unauthenticated caller can make dex reach out, whatever URLs it uses.
+	DefaultMaxFetchesPerSecond = 10
+	// DefaultMaxFetchesPerHostPerMinute caps fetches from one host, so random
+	// paths on a single host do not get around the per-URL retry interval.
+	DefaultMaxFetchesPerHostPerMinute = 60
 )
 
 // Errors a resolution can end in. Each maps to one Outcome label.
@@ -51,6 +59,7 @@ var (
 	ErrInvalidContentType = errors.New("client metadata document is not JSON")
 	ErrInvalidDocument    = errors.New("client metadata document is invalid")
 	ErrClientIDMismatch   = errors.New("client metadata document client_id mismatch")
+	ErrFetchLimited       = errors.New("client metadata document fetch rate limit exceeded")
 
 	// errTransient marks a failure the draft calls transient (§6.1): the
 	// network, a timeout, a 5xx or a 429. A transient failure keeps serving a
@@ -66,6 +75,7 @@ const (
 	OutcomeCacheHit           Outcome = "cache_hit"
 	OutcomeFetched            Outcome = "fetched"
 	OutcomeRateLimited        Outcome = "rate_limited"
+	OutcomeFetchLimited       Outcome = "fetch_limited"
 	OutcomeStaleServed        Outcome = "stale_served"
 	OutcomeHostNotAllowed     Outcome = "host_not_allowed"
 	OutcomeBlockedAddress     Outcome = "blocked_address"
@@ -82,6 +92,8 @@ func outcomeOf(err error) Outcome {
 	switch {
 	case err == nil:
 		return OutcomeFetched
+	case errors.Is(err, ErrFetchLimited):
+		return OutcomeFetchLimited
 	case errors.Is(err, ErrHostNotAllowed):
 		return OutcomeHostNotAllowed
 	case errors.Is(err, ErrBlockedAddress):
@@ -133,6 +145,13 @@ type Config struct {
 	IssuerURL string
 	// MaxCacheEntries bounds the cache. Defaults to DefaultMaxCacheEntries.
 	MaxCacheEntries int
+	// MaxFetchesPerSecond caps document fetches across all hosts. A cache
+	// miss over the limit is refused without a fetch (a cached copy past its
+	// max-age is still served). Defaults to DefaultMaxFetchesPerSecond.
+	MaxFetchesPerSecond float64
+	// MaxFetchesPerHostPerMinute caps document fetches from one host.
+	// Defaults to DefaultMaxFetchesPerHostPerMinute.
+	MaxFetchesPerHostPerMinute int
 
 	// AllowPrivateNetworks lets documents be fetched from loopback, private
 	// and link-local addresses. Only for tests and local development: in a
@@ -169,6 +188,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxCacheEntries <= 0 {
 		c.MaxCacheEntries = DefaultMaxCacheEntries
+	}
+	if c.MaxFetchesPerSecond <= 0 {
+		c.MaxFetchesPerSecond = DefaultMaxFetchesPerSecond
+	}
+	if c.MaxFetchesPerHostPerMinute <= 0 {
+		c.MaxFetchesPerHostPerMinute = DefaultMaxFetchesPerHostPerMinute
 	}
 	return c
 }
@@ -254,6 +279,17 @@ type Resolver struct {
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
+
+	// fetchLimit caps fetches across all hosts; hostLimits caps them per host.
+	fetchLimit *rate.Limiter
+	limitMu    sync.Mutex
+	hostLimits map[string]*hostLimit
+}
+
+// hostLimit is one host's fetch budget.
+type hostLimit struct {
+	limiter  *rate.Limiter
+	lastUsed time.Time
 }
 
 // NewResolver builds a resolver. registry may be nil; now defaults to time.Now.
@@ -290,7 +326,9 @@ func NewResolver(cfg Config, logger *slog.Logger, registry prometheus.Registerer
 			Help:    "Time to fetch and validate a Client ID Metadata Document (cache misses only).",
 			Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2.5, 5},
 		}),
-		cache: make(map[string]cacheEntry),
+		cache:      make(map[string]cacheEntry),
+		fetchLimit: rate.NewLimiter(rate.Limit(cfg.MaxFetchesPerSecond), max(1, int(2*cfg.MaxFetchesPerSecond))),
+		hostLimits: make(map[string]*hostLimit),
 	}
 	if registry != nil {
 		for _, c := range []prometheus.Collector{r.results, r.latency} {
@@ -304,6 +342,16 @@ func NewResolver(cfg Config, logger *slog.Logger, registry prometheus.Registerer
 
 // Resolve returns the client a metadata-document client_id describes.
 func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client, error) {
+	// Checks that need no network come before the cache: a URL refused by
+	// configuration is refused on every request, so remembering it would only
+	// let a caller fill the cache and push out real clients' documents.
+	u, err := r.checkURL(clientID)
+	if err != nil {
+		r.results.WithLabelValues(string(outcomeOf(err))).Inc()
+		r.logger.DebugContext(ctx, "client metadata document refused", "client_id", clientID, "outcome", string(outcomeOf(err)), "err", err)
+		return storage.Client{}, err
+	}
+
 	entry, ok := r.cached(clientID)
 	if ok && r.now().Before(entry.expires) {
 		if entry.err != nil {
@@ -323,9 +371,20 @@ func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.FetchTimeout)
 		defer cancel()
 
-		start := r.now()
-		client, ttl, err := r.fetch(fetchCtx, clientID)
-		r.latency.Observe(r.now().Sub(start).Seconds())
+		var (
+			client storage.Client
+			ttl    time.Duration
+			err    error
+		)
+		if r.allowFetch(u.Hostname()) {
+			start := r.now()
+			client, ttl, err = r.fetch(fetchCtx, clientID)
+			r.latency.Observe(r.now().Sub(start).Seconds())
+		} else {
+			// Over the fetch budget. Transient: a copy fetched earlier is
+			// still served, and nothing is remembered for this URL.
+			err = fmt.Errorf("%w: %w", ErrFetchLimited, errTransient)
+		}
 		r.results.WithLabelValues(string(outcomeOf(err))).Inc()
 
 		if err != nil {
@@ -337,6 +396,12 @@ func (r *Resolver) Resolve(ctx context.Context, clientID string) (storage.Client
 				stale.expires = r.now().Add(r.cfg.FailureRetryInterval)
 				r.store(clientID, stale)
 				return stale.client, nil
+			}
+			if errors.Is(err, ErrFetchLimited) {
+				// Counted in the metrics; a log line per refused request
+				// would let the caller flood the logs as well.
+				r.logger.DebugContext(ctx, "client metadata document refused", "client_id", clientID, "outcome", string(OutcomeFetchLimited))
+				return storage.Client{}, err
 			}
 			r.logger.WarnContext(ctx, "client metadata document refused", "client_id", clientID, "outcome", string(outcomeOf(err)), "err", err)
 			// Not a cached result (§6.2 forbids caching errors): a rate limit
@@ -368,17 +433,38 @@ func (r *Resolver) cached(clientID string) (cacheEntry, bool) {
 	return entry, true
 }
 
+// store caches entry. When the cache is full it makes room by dropping, in
+// order, expired entries, failed fetches, and then (only for a document) any
+// document. A failure never pushes out a document: anyone can make dex try a
+// URL that fails, so failures must not be able to evict real clients.
 func (r *Resolver) store(clientID string, entry cacheEntry) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.cache[clientID]; !exists && len(r.cache) >= r.cfg.MaxCacheEntries {
-		now := r.now()
-		for id, e := range r.cache {
-			if !now.Before(e.usableUntil()) {
-				delete(r.cache, id)
-			}
+	if _, exists := r.cache[clientID]; exists || len(r.cache) < r.cfg.MaxCacheEntries {
+		r.cache[clientID] = entry
+		return
+	}
+	now := r.now()
+	for id, e := range r.cache {
+		if !now.Before(e.usableUntil()) {
+			delete(r.cache, id)
 		}
-		// Still full: drop an arbitrary entry. A miss only costs a refetch.
+	}
+	for id, e := range r.cache {
+		if len(r.cache) < r.cfg.MaxCacheEntries {
+			break
+		}
+		if e.err != nil {
+			delete(r.cache, id)
+		}
+	}
+	if len(r.cache) >= r.cfg.MaxCacheEntries {
+		if entry.err != nil {
+			// Full of documents: leave them. The fetch budget limits how
+			// often this URL is tried instead.
+			return
+		}
+		// Drop an arbitrary document. A miss only costs a refetch.
 		for id := range r.cache {
 			if len(r.cache) < r.cfg.MaxCacheEntries {
 				break
@@ -389,19 +475,59 @@ func (r *Resolver) store(clientID string, entry cacheEntry) {
 	r.cache[clientID] = entry
 }
 
-// fetch retrieves and validates one document.
-func (r *Resolver) fetch(ctx context.Context, clientID string) (storage.Client, time.Duration, error) {
+// allowFetch takes one fetch from the global and the host's budget.
+func (r *Resolver) allowFetch(host string) bool {
+	host = strings.ToLower(host)
+	now := r.now()
+
+	r.limitMu.Lock()
+	defer r.limitMu.Unlock()
+	hl, ok := r.hostLimits[host]
+	if !ok {
+		if len(r.hostLimits) >= r.cfg.MaxCacheEntries {
+			// A budget idle for a minute has refilled: forgetting it changes
+			// nothing. If every one is in use, start over; the global budget
+			// still bounds the fetches.
+			for h, l := range r.hostLimits {
+				if now.Sub(l.lastUsed) >= time.Minute {
+					delete(r.hostLimits, h)
+				}
+			}
+			if len(r.hostLimits) >= r.cfg.MaxCacheEntries {
+				clear(r.hostLimits)
+			}
+		}
+		perHost := r.cfg.MaxFetchesPerHostPerMinute
+		hl = &hostLimit{limiter: rate.NewLimiter(rate.Limit(float64(perHost)/60), max(1, perHost/6))}
+		r.hostLimits[host] = hl
+	}
+	hl.lastUsed = now
+	// The host's budget is checked first so a host over its own limit does
+	// not use up the global one.
+	if !hl.limiter.AllowN(now, 1) {
+		return false
+	}
+	return r.fetchLimit.AllowN(now, 1)
+}
+
+// checkURL applies the checks that need no fetch: the URL parses, its host is
+// allowed, and it is not dex's own origin.
+func (r *Resolver) checkURL(clientID string) (*url.URL, error) {
 	u, err := url.Parse(clientID)
 	if err != nil {
-		return storage.Client{}, 0, fmt.Errorf("%w: %v", ErrInvalidDocument, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDocument, err)
 	}
 	if !r.cfg.hostAllowed(u.Hostname()) {
-		return storage.Client{}, 0, fmt.Errorf("%w: %s", ErrHostNotAllowed, u.Hostname())
+		return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, u.Hostname())
 	}
 	if r.cfg.sameOriginAsIssuer(u) {
-		return storage.Client{}, 0, fmt.Errorf("%w: %s is dex's own origin", ErrHostNotAllowed, u.Host)
+		return nil, fmt.Errorf("%w: %s is dex's own origin", ErrHostNotAllowed, u.Host)
 	}
+	return u, nil
+}
 
+// fetch retrieves and validates one document. The caller has run checkURL.
+func (r *Resolver) fetch(ctx context.Context, clientID string) (storage.Client, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
 	if err != nil {
 		return storage.Client{}, 0, fmt.Errorf("%w: %v", ErrUnreachable, err)

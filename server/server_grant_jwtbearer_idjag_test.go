@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/dexidp/dex/v2/server/grants"
 	"github.com/dexidp/dex/v2/server/internal"
 	"github.com/dexidp/dex/v2/server/oauth2"
+	"github.com/dexidp/dex/v2/server/signer"
 	"github.com/dexidp/dex/v2/storage"
 	"github.com/dexidp/dex/v2/storage/memory"
 )
@@ -425,6 +427,9 @@ func TestValidateIDJAGBearerConfig(t *testing.T) {
 		require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ti}}), name)
 	}
 	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok, ok}}), "duplicate")
+	other := grants.IDJAGTrustedIssuer{Issuer: "https://other-idp.example", ConnectorID: "okta"}
+	require.ErrorContains(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{ok, other}}),
+		"share connector", "two IdPs on one connector could issue tokens for each other's users")
 	require.Error(t, grants.ValidateIDJAGBearerConfig(&grants.IDJAGBearerConfig{}), "empty")
 }
 
@@ -437,4 +442,93 @@ func postToken(t *testing.T, s *Server, httpServer *httptest.Server, vals url.Va
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
 	s.ServeHTTP(rr, req)
 	return rr
+}
+
+func TestJWTBearerIDJAGRefusesUnknownConnector(t *testing.T) {
+	logger := newLogger(t)
+	sig, err := signer.NewMockSigner(testKey)
+	require.NoError(t, err)
+	st := memory.New(logger)
+	require.NoError(t, st.CreateConnector(t.Context(), mockConnector("mock")))
+	_, err = newServer(t.Context(), Config{
+		Issuer:            "https://dex.example",
+		AllowedGrantTypes: []string{oauth2.GrantTypeAuthorizationCode, oauth2.GrantTypeJWTBearer},
+		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+			{Issuer: "https://idp.example", ConnectorID: "okta"},
+		}},
+		Web:     WebConfig{Dir: "../web"},
+		Storage: st,
+		Logger:  logger,
+		Signer:  sig,
+	})
+	require.ErrorContains(t, err, `connector "okta", which does not exist`)
+}
+
+// TestJWTBearerIDJAGHungIssuer checks that an IdP that never answers cannot
+// hold up the token endpoint: discovery and key fetches are bounded by the
+// fetch timeout, and a stuck fetch does not block the requests after it.
+func TestJWTBearerIDJAGHungIssuer(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		jwksPath   string
+		wantStatus int
+	}{
+		{"discovery", "", http.StatusServiceUnavailable},
+		{"signing keys", "/keys", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			hung := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(hung.Close)
+			t.Cleanup(func() { close(release) })
+
+			trusted := grants.IDJAGTrustedIssuer{Issuer: hung.URL, ConnectorID: "mock", AllowedResources: []string{idJAGBearerResource}}
+			if tc.jwksPath != "" {
+				trusted.JWKSURI = hung.URL + tc.jwksPath
+			}
+			ras, rasServer := newTestServer(t, func(c *Config) {
+				require.NoError(t, c.Storage.CreateClient(t.Context(), storage.Client{ID: "harness", Secret: "harness-secret"}))
+				c.AllowedGrantTypes = append(c.AllowedGrantTypes, oauth2.GrantTypeJWTBearer)
+				c.IDJAGBearer = &grants.IDJAGBearerConfig{
+					TrustedIssuers: []grants.IDJAGTrustedIssuer{trusted},
+					FetchTimeout:   200 * time.Millisecond,
+				}
+			})
+			t.Cleanup(ras.Close)
+
+			redeem := func() int {
+				now := time.Now()
+				assertion := signIDJAGBearer(t, map[string]any{
+					"iss": hung.URL, "sub": "u1", "aud": ras.URL, "client_id": "harness",
+					"jti": storage.NewID(), "iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+				}, oauth2.JWTTypeIDJAG)
+				return postToken(t, rasServer, ras, url.Values{
+					"grant_type":    {oauth2.GrantTypeJWTBearer},
+					"assertion":     {assertion},
+					"client_id":     {"harness"},
+					"client_secret": {"harness-secret"},
+				}).Code
+			}
+
+			start := time.Now()
+			codes := make(chan int, 3)
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Go(func() { codes <- redeem() })
+			}
+			wg.Wait()
+			close(codes)
+			for code := range codes {
+				require.Equal(t, tc.wantStatus, code)
+			}
+			// And again: an earlier stuck fetch does not block the next one.
+			require.Equal(t, tc.wantStatus, redeem())
+			require.Less(t, time.Since(start), 5*time.Second, "calls to the IdP are bounded by the fetch timeout")
+		})
+	}
 }

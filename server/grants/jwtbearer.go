@@ -16,6 +16,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/dexidp/dex/v2/connector"
 	"github.com/dexidp/dex/v2/server/connectors"
@@ -73,7 +74,14 @@ type IDJAGBearerConfig struct {
 	// refresh token, the client returns to the IdP for a new ID-JAG, and the
 	// IdP's policy is applied again.
 	AccessTokenValidFor time.Duration
+	// FetchTimeout bounds each request to a trusted issuer: OpenID Connect
+	// discovery and every signing-key fetch. Defaults to 10 seconds.
+	FetchTimeout time.Duration
 }
+
+// defaultIDJAGFetchTimeout bounds calls to a trusted issuer when
+// IDJAGBearerConfig.FetchTimeout is not set.
+const defaultIDJAGFetchTimeout = 10 * time.Second
 
 // ID-JAG bearer rejection reasons, used in logs and the rejection metric.
 const (
@@ -181,6 +189,10 @@ type presentedIDJAG struct {
 // trustedIDJAGIssuer is a configured issuer with its lazily built verifier.
 type trustedIDJAGIssuer struct {
 	IDJAGTrustedIssuer
+	fetchTimeout time.Duration
+
+	// discovery collapses concurrent first uses into one discovery.
+	discovery singleflight.Group
 
 	mu     sync.Mutex
 	keySet oidc.KeySet
@@ -188,14 +200,56 @@ type trustedIDJAGIssuer struct {
 
 // keys returns the issuer's key set, discovering jwks_uri on first use. A
 // discovery failure is retried on the next request.
+//
+// No lock is held across the network: concurrent callers share one discovery,
+// and each stops waiting when its own request ends. The discovery itself is
+// bounded by the fetch timeout, so a hung IdP cannot block later requests.
 func (t *trustedIDJAGIssuer) keys(ctx context.Context) (oidc.KeySet, error) {
+	if ks := t.cachedKeySet(); ks != nil {
+		return ks, nil
+	}
+	ch := t.discovery.DoChan("", func() (any, error) {
+		if ks := t.cachedKeySet(); ks != nil {
+			return ks, nil
+		}
+		ks, err := t.newKeySet()
+		if err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		t.keySet = ks
+		t.mu.Unlock()
+		return ks, nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(oidc.KeySet), nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("discover %s: %w", t.Issuer, ctx.Err())
+	}
+}
+
+func (t *trustedIDJAGIssuer) cachedKeySet() oidc.KeySet {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.keySet != nil {
-		return t.keySet, nil
+	return t.keySet
+}
+
+// newKeySet discovers jwks_uri when it is not configured and builds the key set.
+func (t *trustedIDJAGIssuer) newKeySet() (oidc.KeySet, error) {
+	// The key set outlives any request: it refreshes keys in the background,
+	// so it gets a context of its own. go-oidc makes every request, discovery
+	// and each later key refresh, with the client this context carries, whose
+	// timeout bounds them: one stuck fetch would otherwise hold up every key
+	// refresh after it.
+	timeout := t.fetchTimeout
+	if timeout <= 0 {
+		timeout = defaultIDJAGFetchTimeout
 	}
-	// The key set outlives this request: it refreshes keys in the background.
-	bg := context.WithoutCancel(ctx)
+	bg := oidc.ClientContext(context.Background(), &http.Client{Timeout: timeout})
 	jwksURI := t.JWKSURI
 	if jwksURI == "" {
 		provider, err := oidc.NewProvider(bg, t.Issuer)
@@ -210,8 +264,7 @@ func (t *trustedIDJAGIssuer) keys(ctx context.Context) (oidc.KeySet, error) {
 		}
 		jwksURI = meta.JWKSURI
 	}
-	t.keySet = oidc.NewRemoteKeySet(bg, jwksURI)
-	return t.keySet, nil
+	return oidc.NewRemoteKeySet(bg, jwksURI), nil
 }
 
 func (t *trustedIDJAGIssuer) algs() []jose.SignatureAlgorithm {
@@ -230,20 +283,29 @@ func (t *trustedIDJAGIssuer) algs() []jose.SignatureAlgorithm {
 // per process: replicas behind a load balancer do not share it, so a replay can
 // still succeed once per replica within the assertion's lifetime.
 type replayCache struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
+	mu        sync.Mutex
+	seen      map[string]time.Time
+	lastSweep time.Time
 }
+
+// replaySweepInterval is how often expired entries are dropped. Entries live
+// no longer than the maximum assertion lifetime, so this bounds the cache
+// without walking it on every request.
+const replaySweepInterval = time.Minute
 
 // firstUse records key until expiry and reports whether it was new.
 func (c *replayCache) firstUse(key string, expiry, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, exp := range c.seen {
-		if !now.Before(exp) {
-			delete(c.seen, k)
+	if now.Sub(c.lastSweep) >= replaySweepInterval {
+		for k, exp := range c.seen {
+			if !now.Before(exp) {
+				delete(c.seen, k)
+			}
 		}
+		c.lastSweep = now
 	}
-	if _, ok := c.seen[key]; ok {
+	if exp, ok := c.seen[key]; ok && now.Before(exp) {
 		return false
 	}
 	c.seen[key] = expiry
@@ -288,11 +350,14 @@ func newJWTBearer(config *IDJAGBearerConfig, issuer *tokens.Issuer, issuerURL st
 	if g.config.AccessTokenValidFor == 0 {
 		g.config.AccessTokenValidFor = time.Hour
 	}
+	if g.config.FetchTimeout == 0 {
+		g.config.FetchTimeout = defaultIDJAGFetchTimeout
+	}
 	if g.now == nil {
 		g.now = time.Now
 	}
 	for _, t := range config.TrustedIssuers {
-		g.trusted[t.Issuer] = &trustedIDJAGIssuer{IDJAGTrustedIssuer: t}
+		g.trusted[t.Issuer] = &trustedIDJAGIssuer{IDJAGTrustedIssuer: t, fetchTimeout: g.config.FetchTimeout}
 	}
 	return g
 }
@@ -540,6 +605,10 @@ func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
 		return errors.New("ID-JAG bearer grant: at least one trusted issuer is required")
 	}
 	seen := map[string]bool{}
+	// connectorOwner maps each connector to the issuer that uses it. The
+	// ID-JAG's sub becomes a user ID of that connector, so two IdPs sharing one
+	// would let either issue tokens for the other's users.
+	connectorOwner := map[string]string{}
 	for _, t := range c.TrustedIssuers {
 		u, err := url.Parse(t.Issuer)
 		if err != nil || u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) || u.Host == "" {
@@ -552,6 +621,10 @@ func ValidateIDJAGBearerConfig(c *IDJAGBearerConfig) error {
 		if t.ConnectorID == "" {
 			return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q needs a connectorID", t.Issuer)
 		}
+		if other, ok := connectorOwner[t.ConnectorID]; ok {
+			return fmt.Errorf("ID-JAG bearer grant: trusted issuers %q and %q share connector %q; each issuer needs a connector of its own", other, t.Issuer, t.ConnectorID)
+		}
+		connectorOwner[t.ConnectorID] = t.Issuer
 		for _, alg := range t.SigningAlgs {
 			if !slices.Contains(allIDJAGAlgs, jose.SignatureAlgorithm(alg)) {
 				return fmt.Errorf("ID-JAG bearer grant: trusted issuer %q: unsupported signing algorithm %q", t.Issuer, alg)

@@ -2,8 +2,10 @@ package cimd
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/dexidp/dex/v2/storage"
 )
@@ -74,15 +76,8 @@ func (d Document) Validate(clientID string) error {
 		return fmt.Errorf("%w: redirect_uris is required", ErrInvalidDocument)
 	}
 	for _, ru := range d.RedirectURIs {
-		u, err := url.Parse(ru)
-		if err != nil || !u.IsAbs() {
-			return fmt.Errorf("%w: redirect_uri %q is not an absolute URI", ErrInvalidDocument, ru)
-		}
-		if (u.Scheme == "http" || u.Scheme == "https") && u.Host == "" {
-			return fmt.Errorf("%w: redirect_uri %q has no host", ErrInvalidDocument, ru)
-		}
-		if u.Fragment != "" {
-			return fmt.Errorf("%w: redirect_uri %q has a fragment", ErrInvalidDocument, ru)
+		if err := validateRedirectURI(ru); err != nil {
+			return err
 		}
 	}
 	// §6: use the intersection with what dex supports; refuse the client when
@@ -95,6 +90,61 @@ func (d Document) Validate(clientID string) error {
 		return fmt.Errorf("%w: response_types %q has no response type dex supports (%q)", ErrInvalidDocument, d.ResponseTypes, allowedResponseTypes)
 	}
 	return nil
+}
+
+// validateRedirectURI applies OAuth 2.1 §2.3.1 and RFC 8252 §7 to one
+// redirect URI: https; http only to a loopback address; or a private-use
+// scheme in reverse domain name form (com.example.app:/callback). Anything
+// else (http to a remote host, javascript:, data:, file:, a bare custom
+// scheme) is refused.
+func validateRedirectURI(ru string) error {
+	u, err := url.Parse(ru)
+	if err != nil || !u.IsAbs() {
+		return fmt.Errorf("%w: redirect_uri %q is not an absolute URI", ErrInvalidDocument, ru)
+	}
+	if u.Fragment != "" || strings.Contains(ru, "#") {
+		return fmt.Errorf("%w: redirect_uri %q has a fragment", ErrInvalidDocument, ru)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: redirect_uri %q carries user info", ErrInvalidDocument, ru)
+	}
+	switch scheme := strings.ToLower(u.Scheme); {
+	case scheme == "https":
+		if u.Hostname() == "" {
+			return fmt.Errorf("%w: redirect_uri %q has no host", ErrInvalidDocument, ru)
+		}
+	case scheme == "http":
+		if !isLoopbackIP(u.Hostname()) && !strings.EqualFold(u.Hostname(), "localhost") {
+			return fmt.Errorf("%w: redirect_uri %q uses http to a host that is not loopback", ErrInvalidDocument, ru)
+		}
+	case isPrivateUseScheme(scheme):
+		if u.Opaque != "" && !strings.HasPrefix(u.Opaque, "/") {
+			return fmt.Errorf("%w: redirect_uri %q must have a path (%s:/...)", ErrInvalidDocument, ru, u.Scheme)
+		}
+	default:
+		return fmt.Errorf("%w: redirect_uri %q must use https, http to a loopback address, or a private-use scheme such as com.example.app", ErrInvalidDocument, ru)
+	}
+	return nil
+}
+
+// isLoopbackIP reports whether host is a literal loopback IP address.
+func isLoopbackIP(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// isPrivateUseScheme reports whether scheme is in the reverse domain name
+// form RFC 8252 §7.1 requires: at least one dot, with non-empty labels.
+func isPrivateUseScheme(scheme string) bool {
+	if !strings.Contains(scheme, ".") {
+		return false
+	}
+	for _, label := range strings.Split(scheme, ".") {
+		if label == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // validateAuthentication applies the draft's client authentication rules

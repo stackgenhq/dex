@@ -314,6 +314,10 @@ type ClientIDMetadataDocuments struct {
 	CacheTTL string `json:"cacheTTL"`
 	// MaxCacheTTL caps the max-age a document may ask for. Defaults to "24h".
 	MaxCacheTTL string `json:"maxCacheTTL"`
+	// MaxFetchesPerSecond caps document fetches across all hosts. Defaults to 10.
+	MaxFetchesPerSecond float64 `json:"maxFetchesPerSecond"`
+	// MaxFetchesPerHostPerMinute caps document fetches from one host. Defaults to 60.
+	MaxFetchesPerHostPerMinute int `json:"maxFetchesPerHostPerMinute"`
 }
 
 // ToServerConfig parses the durations into the server's config.
@@ -322,6 +326,9 @@ func (c ClientIDMetadataDocuments) ToServerConfig() (cimd.Config, error) {
 		Enabled:          c.Enabled,
 		AllowedHosts:     c.AllowedHosts,
 		MaxDocumentBytes: c.MaxDocumentBytes,
+
+		MaxFetchesPerSecond:        c.MaxFetchesPerSecond,
+		MaxFetchesPerHostPerMinute: c.MaxFetchesPerHostPerMinute,
 	}
 	for _, d := range []struct {
 		name string

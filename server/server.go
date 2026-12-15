@@ -144,6 +144,9 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 	if err := s.openConnectors(ctx, c); err != nil {
 		return nil, err
 	}
+	if err := checkIDJAGConnectors(ctx, c); err != nil {
+		return nil, err
+	}
 
 	if featureflags.SessionsEnabled.Enabled() {
 		s.logger.InfoContext(ctx, "sessions feature flag is enabled")
@@ -167,6 +170,25 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 	s.startGarbageCollection(ctx, value(c.GCFrequency, 5*time.Minute), rc.now)
 
 	return s, nil
+}
+
+// checkIDJAGConnectors refuses an ID-JAG trusted issuer whose connector does
+// not exist: its users would get tokens naming a connector nobody signs in
+// through, and one added later under that ID would inherit them.
+func checkIDJAGConnectors(ctx context.Context, c Config) error {
+	if c.IDJAGBearer == nil {
+		return nil
+	}
+	conns, err := c.Storage.ListConnectors(ctx)
+	if err != nil {
+		return fmt.Errorf("server: failed to list connectors: %v", err)
+	}
+	for _, t := range c.IDJAGBearer.TrustedIssuers {
+		if !slices.ContainsFunc(conns, func(conn storage.Connector) bool { return conn.ID == t.ConnectorID }) {
+			return fmt.Errorf("server: ID-JAG trusted issuer %q names connector %q, which does not exist", t.Issuer, t.ConnectorID)
+		}
+	}
+	return nil
 }
 
 // openConnectors opens every connector in storage into the cache. Nothing is
