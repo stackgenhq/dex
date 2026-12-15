@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -273,6 +274,9 @@ type OAuth2 struct {
 	// IDJAGAccessTokens is the lifetime of access tokens issued for ID-JAGs, as
 	// a Go duration. Defaults to "1h", capped by expiry.idTokens.
 	IDJAGAccessTokens string `json:"idJAGAccessTokens"`
+	// IDJAGFetchTimeout bounds each request to a trusted issuer (discovery and
+	// key fetches), as a Go duration. Defaults to "10s".
+	IDJAGFetchTimeout string `json:"idJAGFetchTimeout"`
 }
 
 // IDJAGTrustedIssuer is an identity provider whose ID-JAGs dex accepts.
@@ -314,6 +318,10 @@ type ClientIDMetadataDocuments struct {
 	CacheTTL string `json:"cacheTTL"`
 	// MaxCacheTTL caps the max-age a document may ask for. Defaults to "24h".
 	MaxCacheTTL string `json:"maxCacheTTL"`
+	// MaxFetchesPerSecond caps document fetches across all hosts. Defaults to 10.
+	MaxFetchesPerSecond float64 `json:"maxFetchesPerSecond"`
+	// MaxFetchesPerHostPerMinute caps document fetches from one host. Defaults to 60.
+	MaxFetchesPerHostPerMinute int `json:"maxFetchesPerHostPerMinute"`
 }
 
 // ToServerConfig parses the durations into the server's config.
@@ -322,6 +330,12 @@ func (c ClientIDMetadataDocuments) ToServerConfig() (cimd.Config, error) {
 		Enabled:          c.Enabled,
 		AllowedHosts:     c.AllowedHosts,
 		MaxDocumentBytes: c.MaxDocumentBytes,
+
+		MaxFetchesPerSecond:        c.MaxFetchesPerSecond,
+		MaxFetchesPerHostPerMinute: c.MaxFetchesPerHostPerMinute,
+	}
+	if c.MaxFetchesPerSecond < 0 || c.MaxFetchesPerHostPerMinute < 0 || c.MaxDocumentBytes < 0 {
+		return cimd.Config{}, errors.New("invalid config for oauth2.clientIDMetadataDocuments: maxFetchesPerSecond, maxFetchesPerHostPerMinute and maxDocumentBytes must not be negative (0 means the default)")
 	}
 	for _, d := range []struct {
 		name string

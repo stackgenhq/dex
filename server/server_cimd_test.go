@@ -190,6 +190,53 @@ func TestClientIDMetadataDocumentFlow(t *testing.T) {
 		require.Less(t, resp.StatusCode, 500)
 	})
 
+	t.Run("requires S256 PKCE and the code flow at /auth", func(t *testing.T) {
+		const redirect = "http://127.0.0.1/callback"
+		_, docURL, docs := serve(t, redirect, func(*oauth2Client, *http.Request) {})
+		// Enable the implicit and hybrid flows for registered clients, so the
+		// refusal comes from the metadata-document rule.
+		httpServer, server := newTestServer(t, func(c *Config) {
+			c.SupportedResponseTypes = []string{"code", "id_token", "token"}
+			c.ClientIDMetadataDocuments = cimd.Config{Enabled: true, Transport: docs.Client().Transport}
+		})
+		t.Cleanup(httpServer.Close)
+
+		authorize := func(t *testing.T, params map[string]string) *url.URL {
+			t.Helper()
+			q := url.Values{"client_id": {docURL}, "redirect_uri": {redirect}, "scope": {"openid"}, "state": {"st"}, "nonce": {"n"}}
+			for k, v := range params {
+				q.Set(k, v)
+			}
+			rr := httptest.NewRecorder()
+			server.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, httpServer.URL+"/auth/mock?"+q.Encode(), nil))
+			loc, err := url.Parse(rr.Header().Get("Location"))
+			require.NoError(t, err)
+			return loc
+		}
+
+		for name, tc := range map[string]struct {
+			params  map[string]string
+			wantErr string
+		}{
+			"plain PKCE":            {map[string]string{"response_type": "code", "code_challenge": verifier, "code_challenge_method": "plain"}, "invalid_request"},
+			"PKCE method defaulted": {map[string]string{"response_type": "code", "code_challenge": verifier}, "invalid_request"},
+			"no PKCE":               {map[string]string{"response_type": "code"}, "invalid_request"},
+			"implicit":              {map[string]string{"response_type": "id_token token", "code_challenge": codeChallenge, "code_challenge_method": "S256"}, "unsupported_response_type"},
+			"hybrid":                {map[string]string{"response_type": "code id_token", "code_challenge": codeChallenge, "code_challenge_method": "S256"}, "unsupported_response_type"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				loc := authorize(t, tc.params)
+				require.Equal(t, redirect, loc.Scheme+"://"+loc.Host+loc.Path, "the error goes back to the client")
+				require.Equal(t, tc.wantErr, loc.Query().Get("error"), loc.Query().Get("error_description"))
+				require.Contains(t, loc.Query().Get("error_description"), "metadata document", "refused by the metadata-document rule, not a generic one")
+			})
+		}
+
+		loc := authorize(t, map[string]string{"response_type": "code", "code_challenge": codeChallenge, "code_challenge_method": "S256"})
+		require.Empty(t, loc.Query().Get("error"), "S256 with response_type=code proceeds to sign-in")
+		require.NotEqual(t, redirect, loc.Scheme+"://"+loc.Host+loc.Path, "no redirect to the client before sign-in: %s", loc)
+	})
+
 	t.Run("only authorization_code and refresh_token at the token endpoint", func(t *testing.T) {
 		_, docURL, docs := serve(t, "http://127.0.0.1/callback", func(*oauth2Client, *http.Request) {})
 		// Enable the password grant too, so each grant reaches the client check

@@ -432,6 +432,13 @@ func runServe(options serveOptions) error {
 			}
 			serverConfig.IDJAGBearer.AccessTokenValidFor = validFor
 		}
+		if c.OAuth2.IDJAGFetchTimeout != "" {
+			timeout, err := time.ParseDuration(c.OAuth2.IDJAGFetchTimeout)
+			if err != nil || timeout <= 0 {
+				return fmt.Errorf("invalid config value %q for oauth2.idJAGFetchTimeout: must be a positive duration", c.OAuth2.IDJAGFetchTimeout)
+			}
+			serverConfig.IDJAGBearer.FetchTimeout = timeout
+		}
 		for _, t := range c.OAuth2.IDJAGTrustedIssuers {
 			serverConfig.IDJAGBearer.TrustedIssuers = append(serverConfig.IDJAGBearer.TrustedIssuers, grants.IDJAGTrustedIssuer(t))
 			logger.Info("config ID-JAG trusted issuer", "issuer", t.Issuer, "connector_id", t.ConnectorID)
@@ -643,7 +650,7 @@ func runServe(options serveOptions) error {
 		}
 
 		grpcSrv := grpc.NewServer(grpcOptions...)
-		api.RegisterDexServer(grpcSrv, apiserver.NewAPI(serverConfig.Storage, logger, version, serv.Connectors(), serv.Discovery(), serv.Backchannel()))
+		api.RegisterDexServer(grpcSrv, apiserver.NewAPI(serverConfig.Storage, logger, version, serv.Connectors(), serv.Discovery(), serv.Backchannel(), apiserver.WithPinnedConnectors(idJAGConnectorIDs(serverConfig.IDJAGBearer))))
 
 		grpcMetrics.InitializeMetrics(grpcSrv)
 		if c.GRPC.Reflection {
@@ -979,4 +986,16 @@ func buildMFAProviders(authenticators []MFAAuthenticator, issuerURL string, logg
 		}
 	}
 	return providers
+}
+
+// idJAGConnectorIDs lists the connectors ID-JAG trusted issuers map onto.
+func idJAGConnectorIDs(c *grants.IDJAGBearerConfig) []string {
+	if c == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(c.TrustedIssuers))
+	for _, t := range c.TrustedIssuers {
+		ids = append(ids, t.ConnectorID)
+	}
+	return ids
 }

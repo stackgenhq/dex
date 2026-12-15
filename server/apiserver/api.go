@@ -24,9 +24,9 @@ const apiVersion = 4
 // connector CRUD, the discovery handler to serve the same document as HTTP, and
 // the back-channel notifier to tell relying parties about the sessions it ends —
 // rather than the whole Server.
-func NewAPI(s storage.Storage, logger *slog.Logger, version string, conns *connectors.Cache, disc *discovery.Handler, bc *backchannel.Notifier) api.DexServer {
+func NewAPI(s storage.Storage, logger *slog.Logger, version string, conns *connectors.Cache, disc *discovery.Handler, bc *backchannel.Notifier, opts ...Option) api.DexServer {
 	apiLogger := logger.With("component", "api")
-	return dexAPI{
+	d := dexAPI{
 		s:           s,
 		logger:      apiLogger,
 		version:     version,
@@ -34,6 +34,23 @@ func NewAPI(s storage.Storage, logger *slog.Logger, version string, conns *conne
 		discovery:   disc,
 		backchannel: bc,
 		refresh:     tokens.NewRefreshStore(s, time.Now, apiLogger),
+	}
+	for _, opt := range opts {
+		opt(&d)
+	}
+	return d
+}
+
+// Option configures the API server.
+type Option func(*dexAPI)
+
+// WithPinnedConnectors refuses deleting a connector in ids, or changing its
+// type or config, through the API. An ID-JAG trusted issuer maps its subjects
+// onto its connector's user IDs: swapping the connector underneath would hand
+// those user IDs to another upstream. Change the config file instead.
+func WithPinnedConnectors(ids []string) Option {
+	return func(d *dexAPI) {
+		d.pinnedConnectors = append(d.pinnedConnectors, ids...)
 	}
 }
 
@@ -47,6 +64,8 @@ type dexAPI struct {
 	discovery   *discovery.Handler
 	backchannel *backchannel.Notifier
 	refresh     *tokens.RefreshStore
+
+	pinnedConnectors []string
 }
 
 func (d dexAPI) GetVersion(ctx context.Context, req *api.VersionReq) (*api.VersionResp, error) {

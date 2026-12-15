@@ -279,6 +279,13 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Unsupported PKCE challenge method (%q).", codeChallengeMethod)
 	}
 
+	// A metadata-document client is a public client anyone can name, so its
+	// code must be bound with S256: "plain" sends the verifier itself in the
+	// front channel (OAuth 2.1 §4.1.1, RFC 9700 §2.1.1).
+	if client.ClientIDMetadataDocument && (codeChallenge == "" || codeChallengeMethod != oauth2.PKCEMethodS256) {
+		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "Clients identified by a metadata document must use PKCE with code_challenge_method S256.")
+	}
+
 	// Enforce PKCE if configured.
 	// https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-12#section-4.1.1
 	if h.PKCE.Enforce && codeChallenge == "" {
@@ -356,6 +363,12 @@ func (h *Handler) parseAuthorizationRequest(r *http.Request) (*storage.AuthReque
 
 	if len(responseTypes) == 0 {
 		return nil, "", newredirectedAuthErr(oauth2.InvalidRequest, "No response_type provided")
+	}
+	// Metadata-document clients use the code flow only, whatever response
+	// types the server enables for registered clients: a token in the front
+	// channel would skip the PKCE binding.
+	if client.ClientIDMetadataDocument && (!rt.code || rt.idToken || rt.token) {
+		return nil, "", newredirectedAuthErr(oauth2.UnsupportedResponseType, "Clients identified by a metadata document must use response_type=code.")
 	}
 
 	if rt.token && !rt.code && !rt.idToken {
