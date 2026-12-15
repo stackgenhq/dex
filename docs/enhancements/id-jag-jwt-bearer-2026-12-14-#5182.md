@@ -37,8 +37,8 @@ Future Improvements.
   block, is answered below: its own block, which names a connector.
 - [#4842](https://github.com/dexidp/dex/pull/4842) (closed): an earlier DEP for
   the same role that also carried a full RFC 8707 implementation. This DEP is
-  narrower. It binds the access token to a resource only when the ID-JAG names
-  one, and does not change the authorization code flow.
+  narrower. It binds the ID-JAG's access token to the resource the ID-JAG
+  names, and does not change the authorization code flow.
 - [MCP Enterprise-Managed Authorization](https://modelcontextprotocol.io/extensions/auth/enterprise-managed-authorization):
   an MCP client gets an ID-JAG from the enterprise IdP and redeems it at the MCP
   server's authorization server, so the IdP, not each user, decides which agents
@@ -93,7 +93,7 @@ sequenceDiagram
     IdP-->>C: ID-JAG (typ oauth-id-jag+jwt, aud=Dex, client_id, sub, resource)
     C->>Dex: 2. POST /token grant_type=jwt-bearer<br/>assertion=ID-JAG, client credentials
     Note over Dex: Verify signature (IdP JWKS), iss trusted,<br/>aud == Dex issuer, exp/iat, jti unused,<br/>client_id == authenticated client,<br/>resource allowed for this issuer
-    Dex-->>C: Access token (aud = resource or client), scope, no refresh token
+    Dex-->>C: Access token (aud = resource, azp = client), scope, no refresh token
     C->>RS: 3. Request with access token
 ```
 
@@ -116,7 +116,8 @@ oauth2:
       jwksURI: https://acme.okta.com/oauth2/default/v1/keys
       # Optional. Limits which clients may present this IdP's ID-JAGs.
       allowedClientIDs: [wiki-agent]
-      # Resources (RFC 8707) an ID-JAG from this IdP may name.
+      # Required, at least one. Resources (RFC 8707) an ID-JAG from this IdP
+      # may name; an ID-JAG must name one of them.
       allowedResources: [https://mcp.acme.example/mcp]
       # Optional. Defaults to [RS256, ES256].
       signingAlgs: [RS256, ES256]
@@ -166,7 +167,8 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   9. no `cnf`;
   10. `client_id` equals the authenticated client;
   11. the client is in `allowedClientIDs`, when set (`access_denied`);
-  12. every `resource` value is in `allowedResources`;
+  12. it names a `resource`, and every `resource` value is in
+      `allowedResources`;
   13. a requested `scope` is within the ID-JAG's `scope` (`invalid_scope`);
   14. the `jti` was not redeemed before (checked last, so a fixable refusal
       does not burn the assertion).
@@ -196,7 +198,8 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   `issuer_unavailable`, `bad_signature`, `wrong_audience`, `expired`,
   `not_yet_valid`, `lifetime_too_long`, `missing_claim`, `replayed`,
   `client_mismatch`, `client_not_allowed`, `client_not_authenticated`,
-  `unsupported_cnf`, `resource_not_allowed`, `scope_not_granted`.
+  `unsupported_cnf`, `no_resource`, `resource_not_allowed`,
+  `scope_not_granted`.
 
 ### Risks and Mitigations
 
@@ -211,9 +214,16 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 - **Token confusion.** `typ` must be `oauth-id-jag+jwt`, and `aud` must be
   exactly Dex's issuer, so an ID token or an ID-JAG for another server is
   refused.
-- **Resource binding.** An ID-JAG naming a resource Dex does not govern is
-  refused. One it governs binds the token's `aud`, so the token is not accepted
-  by other resources that check `aud`.
+- **Resource binding.** Every access token this grant issues is bound to a
+  resource: `aud` is the resources the ID-JAG names and `azp` the client. An
+  ID-JAG naming no resource, or one Dex does not govern, is refused. A token
+  with the client alone as its audience would look like one the user got by
+  signing in to that client, and a relying party of the client would take it
+  for a sign-in.
+- **Userinfo.** `/userinfo` refuses a resource-bound access token
+  (`401 invalid_token`): it is for its resources, not for this endpoint. A
+  relying party that resolves bearer tokens through `/userinfo` would otherwise
+  take a token for another resource as a sign-in to itself, whatever its `aud`.
 - **Breaking changes.** None for deployments without `idJAGTrustedIssuers`. The
   `GetClientID` change only affects tokens that carry `azp`, which already
   resolved to it.
