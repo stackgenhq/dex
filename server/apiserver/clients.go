@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/dexidp/dex/api/v2"
 	"github.com/dexidp/dex/v2/storage"
@@ -40,6 +41,9 @@ func (d dexAPI) CreateClient(ctx context.Context, req *api.CreateClientReq) (*ap
 
 	if req.Client.Id == "" {
 		req.Client.Id = storage.NewID()
+	}
+	if slices.Contains(d.reservedClientIDs, req.Client.Id) {
+		return nil, fmt.Errorf("client ID %q is an ID-JAG allowed resource and cannot be a client", req.Client.Id)
 	}
 	if req.Client.Secret == "" && !req.Client.Public {
 		req.Client.Secret = storage.NewID() + storage.NewID()

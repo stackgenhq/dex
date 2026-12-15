@@ -61,7 +61,7 @@ func (h *Handler) handle(w http.ResponseWriter, r *http.Request) {
 	if binding.AuthorizedParty != "" && !slices.Contains(idToken.Audience, binding.AuthorizedParty) {
 		h.Logger.InfoContext(ctx, "refused a resource-bound access token at userinfo", "client_id", binding.AuthorizedParty, "aud", idToken.Audience)
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-		h.writeError(w, oauth2.AccessDenied, "The token is bound to another resource.", http.StatusUnauthorized)
+		h.writeError(w, "invalid_token", "The token is bound to another resource.", http.StatusUnauthorized)
 		return
 	}
 

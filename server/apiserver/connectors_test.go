@@ -165,3 +165,17 @@ func TestPinnedConnectors(t *testing.T) {
 		t.Fatalf("other connectors are unaffected: %v", err)
 	}
 }
+
+func TestReservedClientIDs(t *testing.T) {
+	logger := newLogger(t)
+	s := memory.New(logger)
+	apiServer := NewAPI(s, logger, "test", nil, nil, nil, WithReservedClientIDs([]string{"https://mcp.example/mcp"}))
+	ctx := context.Background()
+
+	if _, err := apiServer.CreateClient(ctx, &api.CreateClientReq{Client: &api.Client{Id: "https://mcp.example/mcp", Secret: "s"}}); err == nil {
+		t.Fatal("an ID-JAG resource must not become a client ID")
+	}
+	if _, err := apiServer.CreateClient(ctx, &api.CreateClientReq{Client: &api.Client{Id: "other", Secret: "s"}}); err != nil {
+		t.Fatalf("other client IDs are unaffected: %v", err)
+	}
+}

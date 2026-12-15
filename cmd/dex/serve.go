@@ -650,7 +650,7 @@ func runServe(options serveOptions) error {
 		}
 
 		grpcSrv := grpc.NewServer(grpcOptions...)
-		api.RegisterDexServer(grpcSrv, apiserver.NewAPI(serverConfig.Storage, logger, version, serv.Connectors(), serv.Discovery(), serv.Backchannel(), apiserver.WithPinnedConnectors(idJAGConnectorIDs(serverConfig.IDJAGBearer))))
+		api.RegisterDexServer(grpcSrv, apiserver.NewAPI(serverConfig.Storage, logger, version, serv.Connectors(), serv.Discovery(), serv.Backchannel(), apiserver.WithPinnedConnectors(idJAGConnectorIDs(serverConfig.IDJAGBearer)), apiserver.WithReservedClientIDs(server.IDJAGResources(serverConfig.IDJAGBearer))))
 
 		grpcMetrics.InitializeMetrics(grpcSrv)
 		if c.GRPC.Reflection {

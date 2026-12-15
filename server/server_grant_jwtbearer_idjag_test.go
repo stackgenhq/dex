@@ -770,6 +770,7 @@ func TestUserInfoRefusesResourceBoundTokens(t *testing.T) {
 	rr := userinfo(body["access_token"].(string))
 	require.Equal(t, http.StatusUnauthorized, rr.Code, rr.Body.String())
 	require.Contains(t, rr.Header().Get("WWW-Authenticate"), "invalid_token")
+	require.Contains(t, rr.Body.String(), `"error":"invalid_token"`, "RFC 6750 §3.1")
 	require.NotContains(t, rr.Body.String(), "kilgore@kilgore.trout", "no claims of the refused token")
 
 	// A sign-in token is still answered: one with the client as its audience,
@@ -848,4 +849,37 @@ func TestValidateIDJAGBearerConfigPinnedKeys(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+// TestJWTBearerIDJAGResourceIsNotTheClient checks that an ID-JAG naming the
+// client itself as its resource is refused: its token would have aud = azp =
+// client, the shape of a sign-in token, and /userinfo would answer it.
+func TestJWTBearerIDJAGResourceIsNotTheClient(t *testing.T) {
+	const self = "https://agent.example/oauth/client"
+	st := newIDJAGBearerSetup(t, func(ti *grants.IDJAGTrustedIssuer) {
+		ti.AllowedResources = append(ti.AllowedResources, self)
+	})
+	// Created after startup, so the startup check does not catch it.
+	require.NoError(t, st.rasServer.storage.CreateClient(t.Context(), storage.Client{ID: self, Secret: "self-secret"}))
+	c := st.idJAGClaims()
+	c["client_id"] = self
+	c["resource"] = self
+
+	code, body := st.post(t, self, "self-secret", signIDJAGBearer(t, c, oauth2.JWTTypeIDJAG), nil)
+	require.Equal(t, http.StatusBadRequest, code, body)
+	require.Equal(t, "invalid_grant", body["error"])
+	require.Equal(t, 1.0, st.idJAGBearerRejections("resource_is_client"))
+}
+
+func TestJWTBearerIDJAGRefusesResourceThatIsAClient(t *testing.T) {
+	logger := newLogger(t)
+	st := memory.New(logger)
+	require.NoError(t, st.CreateClient(t.Context(), storage.Client{ID: idJAGBearerResource, Secret: "s"}))
+	err := checkIDJAGResources(t.Context(), Config{
+		Storage: st,
+		IDJAGBearer: &grants.IDJAGBearerConfig{TrustedIssuers: []grants.IDJAGTrustedIssuer{
+			{Issuer: "https://idp.example", ConnectorID: "mock", AllowedResources: []string{idJAGBearerResource}},
+		}},
+	})
+	require.ErrorContains(t, err, "is also a client ID")
 }

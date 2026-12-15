@@ -205,7 +205,7 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   `issuer_unavailable`, `bad_signature`, `wrong_audience`, `expired`,
   `not_yet_valid`, `lifetime_too_long`, `missing_claim`, `replayed`,
   `client_mismatch`, `client_not_allowed`, `client_not_authenticated`,
-  `unsupported_cnf`, `no_resource`, `resource_not_allowed`,
+  `unsupported_cnf`, `no_resource`, `resource_is_client`, `resource_not_allowed`,
   `scope_not_granted`.
 
 ### Risks and Mitigations
@@ -227,6 +227,11 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
   with the client alone as its audience would look like one the user got by
   signing in to that client, and a relying party of the client would take it
   for a sign-in.
+- **A resource is never a client.** A resource equal to a client's ID would
+  make the token's `aud` that client, the shape of a sign-in token for it.
+  Dex refuses to start when an allowed resource is a client ID, the gRPC API
+  refuses to create a client with such an ID, and the grant refuses an ID-JAG
+  naming the requesting client as its resource (`resource_is_client`).
 - **Userinfo.** `/userinfo` refuses a resource-bound access token
   (`401 invalid_token`): it is for its resources, not for this endpoint. A
   relying party that resolves bearer tokens through `/userinfo` would otherwise

@@ -107,6 +107,7 @@ const (
 	idJAGBearerWrongTenant        = "wrong_tenant"
 	idJAGBearerResourceNotAllowed = "resource_not_allowed"
 	idJAGBearerNoResource         = "no_resource"
+	idJAGBearerResourceIsClient   = "resource_is_client"
 	idJAGBearerScopeNotGranted    = "scope_not_granted"
 )
 
@@ -461,6 +462,12 @@ func (g *jwtBearer) Authorize(ctx context.Context, req *Request, client storage.
 		return nil, reject(idJAGBearerNoResource, invalidGrant("The assertion names no resource."))
 	}
 	for _, r := range claims.Resource {
+		// A token whose resource is the client itself has aud = azp = client:
+		// the shape of a token the user got by signing in to that client, so
+		// /userinfo and the client's relying parties would take it for one.
+		if r == client.ID {
+			return nil, reject(idJAGBearerResourceIsClient, invalidGrant("The assertion names the client itself as its resource."), "resource", r)
+		}
 		if !slices.Contains(trusted.AllowedResources, r) {
 			return nil, reject(idJAGBearerResourceNotAllowed, invalidGrant("The assertion names a resource this server does not govern."), "resource", r)
 		}
