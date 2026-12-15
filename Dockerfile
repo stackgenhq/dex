@@ -43,13 +43,29 @@ RUN mkdir -p /var/dex
 RUN mkdir -p /etc/dex
 COPY config.docker.yaml /etc/dex/
 
-FROM ghcr.io/hairyhenderson/gomplate:v5.3.1@sha256:9c73c3cacc598cc9d926c67c5548901a4a4ee2223d29a2dacc910a68a5dfd684 AS gomplate
+# gomplate v5.3.1 built with patched go-jose, x/net and klauspost/compress
+# (images/gomplate/README.md). CGO-free, so plain GOOS/GOARCH cross-compile it.
+FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS gomplate
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG GOPROXY
+
+WORKDIR /usr/local/src/gomplate
+COPY images/gomplate/go.mod images/gomplate/go.sum ./
+RUN go mod download
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+      -ldflags "-s -w -X github.com/hairyhenderson/gomplate/v5/version.Version=v5.3.1" \
+      -o /gomplate github.com/hairyhenderson/gomplate/v5/cmd/gomplate
 
 # For Dependabot to detect base image versions
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine
 
-# 3.24.4's rootfs still ships zlib 1.3.2-r1. The v3.24 repo has 1.4-r0.
-RUN apk add --no-cache 'zlib=1.4-r0'
+# 3.24.4's rootfs ships packages the v3.24 repo has since patched (zlib,
+# OpenSSL: CVE-2026-107494 and CVE-2026-124709, busybox: CVE-2026-140044).
+# Upgrade rather than pin "=x-rN": the Alpine repo keeps only each package's
+# newest build, so an exact pin stops building at its next patch release.
+RUN apk upgrade --no-cache
 
 FROM alpine AS user-setup
 RUN addgroup -g 1001 -S dex && adduser -u 1001 -S -G dex -D -H -s /sbin/nologin dex
