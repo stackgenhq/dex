@@ -388,6 +388,13 @@ func (h *Handler) authenticateClient(ctx context.Context, w http.ResponseWriter,
 	// a client secret. Skip secret validation for them; the authorization code
 	// is still bound to the request through the PKCE challenge.
 	if !client.Public {
+		// A confidential client with no secret cannot authenticate: "" would
+		// match a request that sends none.
+		if client.Secret == "" {
+			h.Logger.ErrorContext(ctx, "confidential client has no secret", "client_id", client.ID)
+			h.writeError(ctx, w, &oauth2.Error{Type: oauth2.InvalidClient, Description: "Invalid client credentials.", Status: http.StatusUnauthorized})
+			return storage.Client{}, false
+		}
 		if subtle.ConstantTimeCompare([]byte(client.Secret), []byte(req.ClientSecret)) != 1 {
 			if req.ClientSecret == "" {
 				h.Logger.InfoContext(ctx, "missing client_secret on token request", "client_id", client.ID)

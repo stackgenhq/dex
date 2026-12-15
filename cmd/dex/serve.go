@@ -223,29 +223,8 @@ func runServe(options serveOptions) error {
 	logger.Info("config storage", "storage_type", c.Storage.Type)
 
 	if len(c.StaticClients) > 0 {
-		for i, client := range c.StaticClients {
-			if client.Name == "" {
-				return fmt.Errorf("invalid config: Name field is required for a client")
-			}
-			if client.ID == "" && client.IDEnv == "" {
-				return fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
-			}
-			if client.IDEnv != "" {
-				if client.ID != "" {
-					return fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
-				}
-				c.StaticClients[i].ID = os.Getenv(client.IDEnv)
-			}
-			if client.Secret == "" && client.SecretEnv == "" && !client.Public {
-				return fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
-			}
-			if client.SecretEnv != "" {
-				if client.Secret != "" {
-					return fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
-				}
-				c.StaticClients[i].Secret = os.Getenv(client.SecretEnv)
-			}
-			logger.Info("config static client", "client_name", client.Name)
+		if err := resolveStaticClients(logger, c.StaticClients); err != nil {
+			return err
 		}
 		s = storage.WithStaticClients(s, c.StaticClients)
 	}
@@ -678,6 +657,41 @@ func runServe(options serveOptions) error {
 
 // applyWebTLSPreferences sets the cipher suites and curve preferences configured in web on cfg.
 // Settings that are not configured leave cfg unchanged.
+// resolveStaticClients checks the static clients and fills in IDs and secrets
+// taken from the environment.
+func resolveStaticClients(logger *slog.Logger, clients []storage.Client) error {
+	for i, client := range clients {
+		if client.Name == "" {
+			return fmt.Errorf("invalid config: Name field is required for a client")
+		}
+		if client.ID == "" && client.IDEnv == "" {
+			return fmt.Errorf("invalid config: ID or IDEnv field is required for a client")
+		}
+		if client.IDEnv != "" {
+			if client.ID != "" {
+				return fmt.Errorf("invalid config: ID and IDEnv fields are exclusive for client %q", client.ID)
+			}
+			clients[i].ID = os.Getenv(client.IDEnv)
+		}
+		if client.Secret == "" && client.SecretEnv == "" && !client.Public {
+			return fmt.Errorf("invalid config: Secret or SecretEnv field is required for client %q", client.ID)
+		}
+		if client.SecretEnv != "" {
+			if client.Secret != "" {
+				return fmt.Errorf("invalid config: Secret and SecretEnv fields are exclusive for client %q", client.ID)
+			}
+			clients[i].Secret = os.Getenv(client.SecretEnv)
+			// An unset variable would leave a confidential client whose secret
+			// is "", which a request sending no secret would match.
+			if clients[i].Secret == "" && !client.Public {
+				return fmt.Errorf("invalid config: SecretEnv %q of client %q is unset or empty", client.SecretEnv, clients[i].ID)
+			}
+		}
+		logger.Info("config static client", "client_name", client.Name)
+	}
+	return nil
+}
+
 func applyWebTLSPreferences(cfg *tls.Config, web Web) error {
 	if len(web.TLSCiphers) > 0 {
 		ciphers, err := parseCipherSuites(web.TLSCiphers)
